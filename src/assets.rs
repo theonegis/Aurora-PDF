@@ -5,9 +5,9 @@ use image::Frame;
 use smallvec::SmallVec;
 use std::{borrow::Cow, sync::Arc};
 
-const AURORA_LOGO_SVG: &[u8] = include_bytes!("../../public/aurora.svg");
-const SUPPORT_WECHAT_JPG: &[u8] = include_bytes!("../../public/support/IMG_2816.JPG");
-const SUPPORT_ALIPAY_JPG: &[u8] = include_bytes!("../../public/support/IMG_2817.JPG");
+const AURORA_LOGO_SVG: &[u8] = include_bytes!("../assets/aurora.svg");
+const SUPPORT_WECHAT_JPG: &[u8] = include_bytes!("../assets/support/IMG_2816.JPG");
+const SUPPORT_ALIPAY_JPG: &[u8] = include_bytes!("../assets/support/IMG_2817.JPG");
 
 /// Embedded application assets plus gpui-component's bundled SVG icon set.
 pub struct AuroraAssets;
