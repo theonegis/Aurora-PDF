@@ -1,0 +1,970 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use gpui::RenderImage;
+use image::{DynamicImage, Frame, ImageBuffer, ImageFormat, Rgba};
+use smallvec::SmallVec;
+use std::{collections::HashMap, io::Cursor, sync::Arc};
+
+pub const THUMB_LOGICAL_WIDTH: u32 = 124;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageSize {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Default for PageSize {
+    fn default() -> Self {
+        Self {
+            width: 595.0,
+            height: 842.0,
+        }
+    }
+}
+
+/// Normalized rectangle in top-left `[0.0, 1.0]` page coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NormRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfOutlineNode {
+    pub title: String,
+    pub page_number: Option<usize>,
+    pub children: Vec<PdfOutlineNode>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PdfTextSelection {
+    pub text: String,
+    pub line_rects: Vec<NormRect>,
+}
+
+#[derive(Clone)]
+pub struct RenderedPageBitmap {
+    pub render_image: Arc<RenderImage>,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Arc<Vec<u8>>,
+}
+
+pub struct PdfDocumentHandle {
+    pub raw_bytes: Arc<Vec<u8>>,
+    pub num_pages: usize,
+    pub page_sizes: Vec<PageSize>,
+    pub outline: Vec<PdfOutlineNode>,
+    pub page_texts: Vec<String>,
+    page_cache: HashMap<(usize, u32), RenderedPageBitmap>,
+    thumb_cache: HashMap<usize, RenderedPageBitmap>,
+}
+
+impl PdfDocumentHandle {
+    /// Parses a PDF byte buffer and loads page dimensions, outline bookmarks, and searchable text.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        let raw_bytes = Arc::new(bytes);
+        let parsed = platform::inspect_pdf(&raw_bytes)?;
+        Ok(Self {
+            raw_bytes,
+            num_pages: parsed.num_pages,
+            page_sizes: parsed.page_sizes,
+            outline: parsed.outline,
+            page_texts: parsed.page_texts,
+            page_cache: HashMap::new(),
+            thumb_cache: HashMap::new(),
+        })
+    }
+
+    pub fn page_size(&self, page_number: usize) -> PageSize {
+        page_number
+            .checked_sub(1)
+            .and_then(|idx| self.page_sizes.get(idx).copied())
+            .unwrap_or_default()
+    }
+
+    /// Searches all pages case-insensitively and returns 1-based matching page numbers.
+    pub fn search_pages(&self, query: &str) -> Vec<usize> {
+        let q = query.trim().to_lowercase();
+        if q.chars().count() < 2 {
+            return Vec::new();
+        }
+        self.page_texts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, text)| {
+                if text.to_lowercase().contains(&q) {
+                    Some(idx + 1)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Returns a cached or newly rasterized page bitmap for `(page_number, zoom)`.
+    pub fn render_page(
+        &mut self,
+        page_number: usize,
+        zoom: f32,
+        scale_factor: f32,
+    ) -> Result<RenderedPageBitmap, String> {
+        let zoom_bucket = (zoom.clamp(0.5, 3.0) * 100.0).round() as u32;
+        if let Some(cached) = self.page_cache.get(&(page_number, zoom_bucket)) {
+            return Ok(cached.clone());
+        }
+
+        let size = self.page_size(page_number);
+        let dpr = scale_factor.clamp(1.0, 2.5);
+        let target_w = ((size.width * zoom * dpr).round() as u32).clamp(16, 4096);
+        let target_h = ((size.height * zoom * dpr).round() as u32).clamp(16, 4096);
+
+        let bitmap = platform::rasterize_page(&self.raw_bytes, page_number, target_w, target_h)?;
+        // Keep cache bounded around the most recently visited pages/zooms.
+        if self.page_cache.len() > 24 {
+            self.page_cache.clear();
+        }
+        self.page_cache
+            .insert((page_number, zoom_bucket), bitmap.clone());
+        Ok(bitmap)
+    }
+
+    /// Returns a cached or newly rasterized `124px` thumbnail bitmap for `page_number`.
+    pub fn render_thumbnail(&mut self, page_number: usize) -> Result<RenderedPageBitmap, String> {
+        if let Some(cached) = self.thumb_cache.get(&page_number) {
+            return Ok(cached.clone());
+        }
+        let size = self.page_size(page_number);
+        let aspect = if size.width > 0.0 {
+            size.height / size.width
+        } else {
+            1.414
+        };
+        let target_w = THUMB_LOGICAL_WIDTH * 2;
+        let target_h = ((target_w as f32 * aspect).round() as u32).max(16);
+        let bitmap = platform::rasterize_page(&self.raw_bytes, page_number, target_w, target_h)?;
+        self.thumb_cache.insert(page_number, bitmap.clone());
+        Ok(bitmap)
+    }
+
+    /// Selects text between two normalized `[0.0, 1.0]` top-left points on a 1-based PDF page.
+    pub fn select_text_between_points(
+        &self,
+        page_number: usize,
+        start_norm: (f32, f32),
+        end_norm: (f32, f32),
+    ) -> Option<PdfTextSelection> {
+        platform::select_text_between_points(&self.raw_bytes, page_number, start_norm, end_norm)
+    }
+
+    /// Selects text inside a normalized `[0.0, 1.0]` top-left rectangle on a 1-based PDF page.
+    pub fn select_text_in_rect(
+        &self,
+        page_number: usize,
+        norm_rect: NormRect,
+    ) -> Option<PdfTextSelection> {
+        platform::select_text_in_rect(&self.raw_bytes, page_number, norm_rect)
+    }
+
+    /// Crops a normalized `[0.0, 1.0]` region of `page_number` and encodes it as a PNG data URL.
+    pub fn crop_region_to_png_data_url(
+        &mut self,
+        page_number: usize,
+        norm_rect: NormRect,
+        zoom: f32,
+    ) -> Result<String, String> {
+        let bitmap = self.render_page(page_number, zoom, 2.0)?;
+        let nx = norm_rect.x.clamp(0.0, 1.0);
+        let ny = norm_rect.y.clamp(0.0, 1.0);
+        let nw = norm_rect.w.clamp(0.0, 1.0 - nx);
+        let nh = norm_rect.h.clamp(0.0, 1.0 - ny);
+
+        let px_x = ((nx * bitmap.width as f32).floor() as u32).min(bitmap.width.saturating_sub(1));
+        let px_y = ((ny * bitmap.height as f32).floor() as u32).min(bitmap.height.saturating_sub(1));
+        let px_w = ((nw * bitmap.width as f32).ceil() as u32)
+            .max(1)
+            .min(bitmap.width.saturating_sub(px_x));
+        let px_h = ((nh * bitmap.height as f32).ceil() as u32)
+            .max(1)
+            .min(bitmap.height.saturating_sub(px_y));
+
+        let mut rgba_buf = Vec::with_capacity((px_w * px_h * 4) as usize);
+        let stride = (bitmap.width * 4) as usize;
+        for row in px_y..(px_y + px_h) {
+            let row_start = row as usize * stride + (px_x as usize * 4);
+            let row_end = row_start + (px_w as usize * 4);
+            let slice = &bitmap.bgra[row_start..row_end];
+            for px in slice.chunks_exact(4) {
+                // BGRA -> RGBA
+                rgba_buf.push(px[2]);
+                rgba_buf.push(px[1]);
+                rgba_buf.push(px[0]);
+                rgba_buf.push(px[3]);
+            }
+        }
+
+        let img_buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(px_w, px_h, rgba_buf)
+            .ok_or_else(|| "创建裁剪图像缓冲区失败".to_string())?;
+        let mut png_bytes = Vec::new();
+        DynamicImage::ImageRgba8(img_buf)
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .map_err(|e| format!("PNG 编码失败：{e}"))?;
+
+        Ok(format!("data:image/png;base64,{}", BASE64.encode(&png_bytes)))
+    }
+}
+
+pub(crate) fn bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> RenderedPageBitmap {
+    let shared_bgra = Arc::new(bgra.clone());
+    let img_buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, bgra)
+        .expect("BGRA buffer dimensions match width * height * 4");
+    let render_image = Arc::new(RenderImage::new(SmallVec::from_elem(
+        Frame::new(img_buf),
+        1,
+    )));
+    RenderedPageBitmap {
+        render_image,
+        width,
+        height,
+        bgra: shared_bgra,
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::ffi::{c_void, CStr, CString};
+    use std::os::raw::c_char;
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug)]
+    struct CGAffineTransform {
+        a: f64,
+        b: f64,
+        c: f64,
+        d: f64,
+        tx: f64,
+        ty: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGDataProviderCreateWithData(
+            info: *mut c_void,
+            data: *const c_void,
+            size: usize,
+            release_data: Option<extern "C" fn(*mut c_void, *const c_void, usize)>,
+        ) -> *mut c_void;
+        fn CGDataProviderRelease(provider: *mut c_void);
+        fn CGPDFDocumentCreateWithProvider(provider: *mut c_void) -> *mut c_void;
+        fn CGPDFDocumentRelease(doc: *mut c_void);
+        fn CGPDFDocumentGetNumberOfPages(doc: *mut c_void) -> usize;
+        fn CGPDFDocumentGetPage(doc: *mut c_void, page_number: usize) -> *mut c_void;
+        fn CGPDFPageGetBoxRect(page: *mut c_void, box_type: i32) -> CGRect;
+        fn CGPDFPageGetRotationAngle(page: *mut c_void) -> i32;
+        fn CGPDFPageGetDrawingTransform(
+            page: *mut c_void,
+            box_type: i32,
+            rect: CGRect,
+            rotate: i32,
+            preserve_aspect_ratio: bool,
+        ) -> CGAffineTransform;
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceRelease(cs: *mut c_void);
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *mut c_void,
+            bitmap_info: u32,
+        ) -> *mut c_void;
+        fn CGContextRelease(ctx: *mut c_void);
+        fn CGContextSetRGBFillColor(ctx: *mut c_void, r: f64, g: f64, b: f64, a: f64);
+        fn CGContextFillRect(ctx: *mut c_void, rect: CGRect);
+        fn CGContextConcatCTM(ctx: *mut c_void, transform: CGAffineTransform);
+        fn CGContextDrawPDFPage(ctx: *mut c_void, page: *mut c_void);
+    }
+
+    #[link(name = "Foundation", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "PDFKit", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    pub(super) struct ParsedPdfMeta {
+        pub num_pages: usize,
+        pub page_sizes: Vec<PageSize>,
+        pub outline: Vec<PdfOutlineNode>,
+        pub page_texts: Vec<String>,
+    }
+
+    unsafe fn cls(name: &str) -> *mut c_void {
+        let c = CString::new(name).unwrap();
+        objc_getClass(c.as_ptr())
+    }
+
+    unsafe fn sel(name: &str) -> *mut c_void {
+        let c = CString::new(name).unwrap();
+        sel_registerName(c.as_ptr())
+    }
+
+    unsafe fn nsstring_to_string(ns: *mut c_void) -> String {
+        if ns.is_null() {
+            return String::new();
+        }
+        let send_utf8: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let ptr = send_utf8(ns, sel("UTF8String"));
+        if ptr.is_null() {
+            return String::new();
+        }
+        CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    }
+
+    unsafe fn open_pdfkit_document(bytes: &[u8]) -> *mut c_void {
+        let send_data: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            usize,
+        ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+        let send_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let send_obj1: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+
+        let ns_data = send_data(
+            cls("NSData"),
+            sel("dataWithBytes:length:"),
+            bytes.as_ptr() as *const c_void,
+            bytes.len(),
+        );
+        if ns_data.is_null() {
+            return std::ptr::null_mut();
+        }
+        let alloc = send_obj(cls("PDFDocument"), sel("alloc"));
+        if alloc.is_null() {
+            return std::ptr::null_mut();
+        }
+        send_obj1(alloc, sel("initWithData:"), ns_data)
+    }
+
+    unsafe fn release_objc(obj: *mut c_void) {
+        if !obj.is_null() {
+            let send_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            send_void(obj, sel("release"));
+        }
+    }
+
+    unsafe fn read_outline_children(
+        pdf_doc: *mut c_void,
+        outline_node: *mut c_void,
+        num_pages: usize,
+        depth: usize,
+    ) -> Vec<PdfOutlineNode> {
+        if outline_node.is_null() || depth > 8 {
+            return Vec::new();
+        }
+        let send_usize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let send_idx: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let send_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let send_index_for_page: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ) -> usize = std::mem::transmute(objc_msgSend as *const c_void);
+        let send_responds: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ) -> bool = std::mem::transmute(objc_msgSend as *const c_void);
+
+        let count = send_usize(outline_node, sel("numberOfChildren"));
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let child = send_idx(outline_node, sel("childAtIndex:"), i);
+            if child.is_null() {
+                continue;
+            }
+            let title = nsstring_to_string(send_obj(child, sel("label")))
+                .trim()
+                .to_string();
+            let mut dest = send_obj(child, sel("destination"));
+            if dest.is_null() {
+                let action = send_obj(child, sel("action"));
+                if !action.is_null() && send_responds(action, sel("respondsToSelector:"), sel("destination")) {
+                    dest = send_obj(action, sel("destination"));
+                }
+            }
+            let page_number = if !dest.is_null() {
+                let page_obj = send_obj(dest, sel("page"));
+                if !page_obj.is_null() {
+                    let idx = send_index_for_page(pdf_doc, sel("indexForPage:"), page_obj);
+                    if idx < num_pages {
+                        Some(idx + 1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let children = read_outline_children(pdf_doc, child, num_pages, depth + 1);
+            if !title.is_empty() || !children.is_empty() {
+                out.push(PdfOutlineNode {
+                    title: if title.is_empty() {
+                        "未命名章节".into()
+                    } else {
+                        title
+                    },
+                    page_number,
+                    children,
+                });
+            }
+        }
+        out
+    }
+
+    fn effective_page_size(cg_page: *mut c_void) -> (CGRect, PageSize) {
+        unsafe {
+            // kCGPDFCropBox = 1, kCGPDFMediaBox = 0
+            let mut box_rect = CGPDFPageGetBoxRect(cg_page, 1);
+            if box_rect.size.width <= 1.0 || box_rect.size.height <= 1.0 {
+                box_rect = CGPDFPageGetBoxRect(cg_page, 0);
+            }
+            let rot = CGPDFPageGetRotationAngle(cg_page).rem_euclid(360);
+            let (w, h) = if rot == 90 || rot == 270 {
+                (box_rect.size.height as f32, box_rect.size.width as f32)
+            } else {
+                (box_rect.size.width as f32, box_rect.size.height as f32)
+            };
+            (
+                box_rect,
+                PageSize {
+                    width: if w > 1.0 { w } else { 595.0 },
+                    height: if h > 1.0 { h } else { 842.0 },
+                },
+            )
+        }
+    }
+
+    pub(super) fn inspect_pdf(bytes: &[u8]) -> Result<ParsedPdfMeta, String> {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let provider = CGDataProviderCreateWithData(
+                std::ptr::null_mut(),
+                bytes.as_ptr() as *const c_void,
+                bytes.len(),
+                None,
+            );
+            if provider.is_null() {
+                return Err("无法初始化 CoreGraphics PDF 数据源".into());
+            }
+            let cg_doc = CGPDFDocumentCreateWithProvider(provider);
+            CGDataProviderRelease(provider);
+            if cg_doc.is_null() {
+                return Err("无法解析 PDF 文档（文件损坏或格式无效）".into());
+            }
+
+            let num_pages = CGPDFDocumentGetNumberOfPages(cg_doc);
+            if num_pages == 0 {
+                CGPDFDocumentRelease(cg_doc);
+                return Err("PDF 文档不包含任何页面".into());
+            }
+
+            let mut page_sizes = Vec::with_capacity(num_pages);
+            for p in 1..=num_pages {
+                let page = CGPDFDocumentGetPage(cg_doc, p);
+                if page.is_null() {
+                    page_sizes.push(PageSize::default());
+                } else {
+                    page_sizes.push(effective_page_size(page).1);
+                }
+            }
+            CGPDFDocumentRelease(cg_doc);
+
+            let mut outline = Vec::new();
+            let mut page_texts = vec![String::new(); num_pages];
+            let pdf_doc = open_pdfkit_document(bytes);
+            if !pdf_doc.is_null() {
+                let send_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                let send_idx: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+
+                let root = send_obj(pdf_doc, sel("outlineRoot"));
+                if !root.is_null() {
+                    outline = read_outline_children(pdf_doc, root, num_pages, 0);
+                }
+
+                for i in 0..num_pages {
+                    let pdf_page = send_idx(pdf_doc, sel("pageAtIndex:"), i);
+                    if !pdf_page.is_null() {
+                        let ns_str = send_obj(pdf_page, sel("string"));
+                        page_texts[i] = nsstring_to_string(ns_str);
+                    }
+                }
+                release_objc(pdf_doc);
+            }
+
+            Ok(ParsedPdfMeta {
+                num_pages,
+                page_sizes,
+                outline,
+                page_texts,
+            })
+        })
+    }
+
+    pub(super) fn rasterize_page(
+        bytes: &[u8],
+        page_number: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<RenderedPageBitmap, String> {
+        unsafe {
+            let provider = CGDataProviderCreateWithData(
+                std::ptr::null_mut(),
+                bytes.as_ptr() as *const c_void,
+                bytes.len(),
+                None,
+            );
+            if provider.is_null() {
+                return Err("创建 CoreGraphics 数据源失败".into());
+            }
+            let cg_doc = CGPDFDocumentCreateWithProvider(provider);
+            CGDataProviderRelease(provider);
+            if cg_doc.is_null() {
+                return Err("打开 CoreGraphics PDF 失败".into());
+            }
+
+            let cg_page = CGPDFDocumentGetPage(cg_doc, page_number);
+            if cg_page.is_null() {
+                CGPDFDocumentRelease(cg_doc);
+                return Err(format!("PDF 第 {page_number} 页不存在"));
+            }
+
+            let w = width.max(1) as usize;
+            let h = height.max(1) as usize;
+            let mut buf = vec![0u8; w * h * 4];
+            let cs = CGColorSpaceCreateDeviceRGB();
+            // kCGImageAlphaPremultipliedFirst (2) | kCGBitmapByteOrder32Little (2 << 12) => BGRA8888
+            let ctx = CGBitmapContextCreate(
+                buf.as_mut_ptr() as *mut c_void,
+                w,
+                h,
+                8,
+                w * 4,
+                cs,
+                2 | (2 << 12),
+            );
+            if ctx.is_null() {
+                CGColorSpaceRelease(cs);
+                CGPDFDocumentRelease(cg_doc);
+                return Err("创建 CGBitmapContext 失败".into());
+            }
+
+            let target_rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: w as f64,
+                    height: h as f64,
+                },
+            };
+            CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+            CGContextFillRect(ctx, target_rect);
+
+            let box_type = if CGPDFPageGetBoxRect(cg_page, 1).size.width > 1.0 {
+                1
+            } else {
+                0
+            };
+            let transform = CGPDFPageGetDrawingTransform(cg_page, box_type, target_rect, 0, true);
+            CGContextConcatCTM(ctx, transform);
+            CGContextDrawPDFPage(ctx, cg_page);
+
+            CGContextRelease(ctx);
+            CGColorSpaceRelease(cs);
+            CGPDFDocumentRelease(cg_doc);
+
+            Ok(bgra_to_render_image(width, height, buf))
+        }
+    }
+
+    pub(super) fn select_text_between_points(
+        bytes: &[u8],
+        page_number: usize,
+        start_norm: (f32, f32),
+        end_norm: (f32, f32),
+    ) -> Option<PdfTextSelection> {
+        let idx = page_number.checked_sub(1)?;
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let pdf_doc = open_pdfkit_document(bytes);
+            if pdf_doc.is_null() {
+                return None;
+            }
+            let send_usize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let send_idx: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let send_box_rect: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                isize,
+            ) -> CGRect = std::mem::transmute(objc_msgSend as *const c_void);
+            let send_pts: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                CGPoint,
+                CGPoint,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+            let send_rect_sel: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                CGRect,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+
+            let count = send_usize(pdf_doc, sel("pageCount"));
+            if idx >= count {
+                release_objc(pdf_doc);
+                return None;
+            }
+            let page = send_idx(pdf_doc, sel("pageAtIndex:"), idx);
+            if page.is_null() {
+                release_objc(pdf_doc);
+                return None;
+            }
+
+            // Use CropBox (1) if valid, else MediaBox (0)
+            let mut box_rect = send_box_rect(page, sel("boundsForBox:"), 1);
+            if box_rect.size.width <= 1.0 || box_rect.size.height <= 1.0 {
+                box_rect = send_box_rect(page, sel("boundsForBox:"), 0);
+            }
+            if box_rect.size.width <= 1.0 || box_rect.size.height <= 1.0 {
+                release_objc(pdf_doc);
+                return None;
+            }
+
+            let p1 = CGPoint {
+                x: box_rect.origin.x + start_norm.0.clamp(0.0, 1.0) as f64 * box_rect.size.width,
+                y: box_rect.origin.y
+                    + (1.0 - start_norm.1.clamp(0.0, 1.0) as f64) * box_rect.size.height,
+            };
+            let p2 = CGPoint {
+                x: box_rect.origin.x + end_norm.0.clamp(0.0, 1.0) as f64 * box_rect.size.width,
+                y: box_rect.origin.y
+                    + (1.0 - end_norm.1.clamp(0.0, 1.0) as f64) * box_rect.size.height,
+            };
+
+            let mut selection = send_pts(page, sel("selectionFromPoint:toPoint:"), p1, p2);
+            let mut parsed = extract_selection_lines(selection, page, box_rect);
+            if parsed.as_ref().map(|s| s.text.trim().is_empty()).unwrap_or(true) {
+                let min_x = p1.x.min(p2.x);
+                let min_y = p1.y.min(p2.y);
+                let rect = CGRect {
+                    origin: CGPoint { x: min_x, y: min_y },
+                    size: CGSize {
+                        width: (p1.x - p2.x).abs().max(2.0),
+                        height: (p1.y - p2.y).abs().max(2.0),
+                    },
+                };
+                selection = send_rect_sel(page, sel("selectionForRect:"), rect);
+                parsed = extract_selection_lines(selection, page, box_rect);
+            }
+
+            release_objc(pdf_doc);
+            parsed.filter(|s| !s.text.trim().is_empty())
+        })
+    }
+
+    pub(super) fn select_text_in_rect(
+        bytes: &[u8],
+        page_number: usize,
+        norm_rect: NormRect,
+    ) -> Option<PdfTextSelection> {
+        let idx = page_number.checked_sub(1)?;
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let pdf_doc = open_pdfkit_document(bytes);
+            if pdf_doc.is_null() {
+                return None;
+            }
+            let send_usize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let send_idx: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let send_box_rect: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                isize,
+            ) -> CGRect = std::mem::transmute(objc_msgSend as *const c_void);
+            let send_rect_sel: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                CGRect,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+
+            let count = send_usize(pdf_doc, sel("pageCount"));
+            if idx >= count {
+                release_objc(pdf_doc);
+                return None;
+            }
+            let page = send_idx(pdf_doc, sel("pageAtIndex:"), idx);
+            if page.is_null() {
+                release_objc(pdf_doc);
+                return None;
+            }
+
+            let mut box_rect = send_box_rect(page, sel("boundsForBox:"), 1);
+            if box_rect.size.width <= 1.0 || box_rect.size.height <= 1.0 {
+                box_rect = send_box_rect(page, sel("boundsForBox:"), 0);
+            }
+            if box_rect.size.width <= 1.0 || box_rect.size.height <= 1.0 {
+                release_objc(pdf_doc);
+                return None;
+            }
+
+            let pdf_rect = CGRect {
+                origin: CGPoint {
+                    x: box_rect.origin.x + norm_rect.x as f64 * box_rect.size.width,
+                    y: box_rect.origin.y
+                        + (1.0 - (norm_rect.y + norm_rect.h) as f64) * box_rect.size.height,
+                },
+                size: CGSize {
+                    width: (norm_rect.w as f64 * box_rect.size.width).max(2.0),
+                    height: (norm_rect.h as f64 * box_rect.size.height).max(2.0),
+                },
+            };
+
+            let selection = send_rect_sel(page, sel("selectionForRect:"), pdf_rect);
+            let parsed = extract_selection_lines(selection, page, box_rect);
+            release_objc(pdf_doc);
+            parsed.filter(|s| !s.text.trim().is_empty())
+        })
+    }
+
+    unsafe fn extract_selection_lines(
+        selection: *mut c_void,
+        page: *mut c_void,
+        box_rect: CGRect,
+    ) -> Option<PdfTextSelection> {
+        if selection.is_null() {
+            return None;
+        }
+        let send_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let send_usize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let send_idx: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let send_bounds_for_page: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ) -> CGRect = std::mem::transmute(objc_msgSend as *const c_void);
+
+        let text = nsstring_to_string(send_obj(selection, sel("string")))
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            return None;
+        }
+
+        let lines = send_obj(selection, sel("selectionsByLine"));
+        let mut line_rects = Vec::new();
+        if !lines.is_null() {
+            let line_count = send_usize(lines, sel("count"));
+            for i in 0..line_count {
+                let line = send_idx(lines, sel("objectAtIndex:"), i);
+                if line.is_null() {
+                    continue;
+                }
+                let r = send_bounds_for_page(line, sel("boundsForPage:"), page);
+                if r.size.width > 0.5 && r.size.height > 0.5 {
+                    let nx = ((r.origin.x - box_rect.origin.x) / box_rect.size.width) as f32;
+                    let ny = (1.0
+                        - (r.origin.y + r.size.height - box_rect.origin.y) / box_rect.size.height)
+                        as f32;
+                    let nw = (r.size.width / box_rect.size.width) as f32;
+                    let nh = (r.size.height / box_rect.size.height) as f32;
+                    line_rects.push(NormRect {
+                        x: nx.clamp(0.0, 1.0),
+                        y: ny.clamp(0.0, 1.0),
+                        w: nw.clamp(0.0, 1.0),
+                        h: nh.clamp(0.0, 1.0),
+                    });
+                }
+            }
+        }
+
+        Some(PdfTextSelection { text, line_rects })
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use super::*;
+
+    pub(super) struct ParsedPdfMeta {
+        pub num_pages: usize,
+        pub page_sizes: Vec<PageSize>,
+        pub outline: Vec<PdfOutlineNode>,
+        pub page_texts: Vec<String>,
+    }
+
+    pub(super) fn inspect_pdf(bytes: &[u8]) -> Result<ParsedPdfMeta, String> {
+        if !bytes.starts_with(b"%PDF") {
+            return Err("无效的 PDF 文件头".into());
+        }
+        Ok(ParsedPdfMeta {
+            num_pages: 1,
+            page_sizes: vec![PageSize::default()],
+            outline: Vec::new(),
+            page_texts: vec![String::new()],
+        })
+    }
+
+    pub(super) fn rasterize_page(
+        _bytes: &[u8],
+        _page_number: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<RenderedPageBitmap, String> {
+        let buf = vec![255u8; (width * height * 4) as usize];
+        Ok(bgra_to_render_image(width, height, buf))
+    }
+
+    pub(super) fn select_text_between_points(
+        _bytes: &[u8],
+        _page_number: usize,
+        _start_norm: (f32, f32),
+        _end_norm: (f32, f32),
+    ) -> Option<PdfTextSelection> {
+        None
+    }
+
+    pub(super) fn select_text_in_rect(
+        _bytes: &[u8],
+        _page_number: usize,
+        _norm_rect: NormRect,
+    ) -> Option<PdfTextSelection> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pdf_bytes() -> Vec<u8> {
+        b"%PDF-1.4
+1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj
+2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj
+3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>endobj
+4 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>endobj
+5 0 obj<< /Length 48 >>stream
+BT /F1 16 Tf 30 340 Td (Hello AuroraPDF World) Tj ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000309 00000 n 
+trailer<< /Size 6 /Root 1 0 R >>
+startxref
+407
+%%EOF
+"
+        .to_vec()
+    }
+
+    #[test]
+    fn parses_in_memory_pdf_rasterizes_and_crops_png() {
+        let mut handle = PdfDocumentHandle::from_bytes(sample_pdf_bytes()).unwrap();
+        assert_eq!(handle.num_pages, 1);
+        assert_eq!(
+            handle.page_size(1),
+            PageSize {
+                width: 300.0,
+                height: 400.0
+            }
+        );
+
+        let bmp = handle.render_page(1, 1.0, 1.0).unwrap();
+        assert_eq!(bmp.width, 300);
+        assert_eq!(bmp.height, 400);
+        assert_eq!(bmp.bgra.len(), 300 * 400 * 4);
+
+        let data_url = handle
+            .crop_region_to_png_data_url(
+                1,
+                NormRect {
+                    x: 0.05,
+                    y: 0.05,
+                    w: 0.5,
+                    h: 0.25,
+                },
+                1.0,
+            )
+            .unwrap();
+        assert!(data_url.starts_with("data:image/png;base64,"));
+        let b64 = data_url.trim_start_matches("data:image/png;base64,");
+        let decoded = BASE64.decode(b64).unwrap();
+        let loaded = image::load_from_memory(&decoded).unwrap();
+        assert!(loaded.width() > 50);
+        assert!(loaded.height() > 50);
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(handle.search_pages("AuroraPDF"), vec![1]);
+            let sel = handle
+                .select_text_between_points(1, (0.05, 0.13), (0.85, 0.14))
+                .expect("should select sample PDF text");
+            assert!(sel.text.contains("AuroraPDF"));
+            assert!(!sel.line_rects.is_empty());
+        }
+    }
+}

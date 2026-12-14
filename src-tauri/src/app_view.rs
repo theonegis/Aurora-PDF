@@ -1,0 +1,4957 @@
+use crate::assets::decode_data_url_to_render_image;
+use crate::config::{
+    default_context_commands, format_prompt_template, load_settings, parse_hex_rgb, rgb_u8,
+    save_settings, AppSettings, ContextCommand, EpubLayoutMode, EpubPaperTheme, LocalEndpointKind,
+    ProviderId, ThemePalette, AUTHOR_INFO, AURORA_THEMES, SYSTEM_FONT_VALUE,
+};
+use crate::document::{
+    copy_image_to_clipboard, load_document_from_path, EpubBlock, EpubChapter, EpubTocItem,
+    LoadedDocument,
+};
+use crate::local_llm::{
+    spawn_local_llm_stream, spawn_test_connection, LocalChatMessage as ApiChatMessage,
+    LocalChatRequest,
+};
+use crate::pdf_engine::{
+    NormRect, PdfDocumentHandle, PdfOutlineNode, PdfTextSelection, RenderedPageBitmap,
+    THUMB_LOGICAL_WIDTH,
+};
+use crate::webview_manager::{ProviderSessionInfo, WryProviderManager, WryWebViewSlot};
+use gpui::{
+    actions, canvas, div, img, prelude::*, px, relative, rgb, AnyElement, App, Bounds,
+    ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
+    HighlightStyle, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, RenderImage,
+    ScrollHandle, ScrollWheelEvent, SharedString, Styled, Subscription, TextLayout, Window,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::ScrollableElement;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+actions!(
+    aurora_app,
+    [
+        OpenDocumentAction,
+        ToggleSearchAction,
+        ToggleCaptureAction,
+        EscapeAction
+    ]
+);
+
+const CONTEXT_NAME: &str = "AuroraApp";
+const MIN_PDF_ZOOM: f32 = 0.5;
+const MAX_PDF_ZOOM: f32 = 3.0;
+const MIN_COMPOSER_HEIGHT: f32 = 88.0;
+const MAX_COMPOSER_HEIGHT: f32 = 360.0;
+const DEFAULT_COMPOSER_HEIGHT: f32 = 136.0;
+
+const FALLBACK_SYSTEM_FONTS: &[&str] = &[
+    "PingFang SC",
+    "Songti SC",
+    "Kaiti SC",
+    "Heiti SC",
+    "Microsoft YaHei",
+    "SimSun",
+    "Noto Serif CJK SC",
+    "Noto Sans CJK SC",
+    "Georgia",
+    "SF Pro Text",
+    "Segoe UI",
+    "Times New Roman",
+];
+
+pub fn init_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-o", OpenDocumentAction, Some(CONTEXT_NAME)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-o", OpenDocumentAction, Some(CONTEXT_NAME)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-f", ToggleSearchAction, Some(CONTEXT_NAME)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f", ToggleSearchAction, Some(CONTEXT_NAME)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-a", ToggleCaptureAction, Some(CONTEXT_NAME)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-a", ToggleCaptureAction, Some(CONTEXT_NAME)),
+        KeyBinding::new("escape", EscapeAction, Some(CONTEXT_NAME)),
+    ]);
+}
+
+pub fn sync_gpui_component_theme(palette: &ThemePalette, cx: &mut App) {
+    let theme = gpui_component::Theme::global_mut(cx);
+    theme.mode = if palette.is_dark {
+        gpui_component::ThemeMode::Dark
+    } else {
+        gpui_component::ThemeMode::Light
+    };
+    theme.colors.background = palette.canvas_bg.into();
+    theme.colors.foreground = palette.ink.into();
+    theme.colors.primary = palette.accent.into();
+    theme.colors.primary_active = palette.accent_deep.into();
+    theme.colors.primary_foreground = palette.on_accent.into();
+    theme.colors.accent = palette.soft_accent.into();
+    theme.colors.accent_foreground = palette.ink.into();
+    theme.colors.border = palette.line.into();
+    theme.colors.input = palette.line.into();
+    theme.colors.ring = palette.accent.into();
+    theme.colors.caret = palette.accent.into();
+    theme.colors.muted_foreground = palette.muted.into();
+    theme.colors.popover = palette.card_bg.into();
+    theme.colors.popover_foreground = palette.ink.into();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Appearance,
+    Ai,
+    About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PdfSideTab {
+    Pages,
+    Outline,
+}
+
+#[derive(Debug, Clone)]
+struct LocalUiMessage {
+    id: String,
+    is_user: bool,
+    content: String,
+    command_label: Option<String>,
+    image_data_url: Option<String>,
+    image_render: Option<Arc<RenderImage>>,
+    tokens_per_sec: Option<f64>,
+    streaming: bool,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SelectionContextMenuState {
+    x: f32,
+    y: f32,
+    selected_text: String,
+    page_or_chapter_label: String,
+}
+
+#[derive(Debug, Clone)]
+struct PdfDragSelection {
+    page_number: usize,
+    start_norm: (f32, f32),
+    current_norm: (f32, f32),
+    selection: Option<PdfTextSelection>,
+}
+
+#[derive(Debug, Clone)]
+struct CropDragState {
+    page_number: usize,
+    start_norm: (f32, f32),
+    current_norm: (f32, f32),
+}
+
+impl CropDragState {
+    fn norm_rect(&self) -> NormRect {
+        let x = self.start_norm.0.min(self.current_norm.0).clamp(0.0, 1.0);
+        let y = self.start_norm.1.min(self.current_norm.1).clamp(0.0, 1.0);
+        let w = (self.start_norm.0 - self.current_norm.0).abs().min(1.0 - x);
+        let h = (self.start_norm.1 - self.current_norm.1).abs().min(1.0 - y);
+        NormRect { x, y, w, h }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CapturedCrop {
+    page_number: usize,
+    norm_rect: NormRect,
+    data_url: String,
+}
+
+#[derive(Debug, Clone)]
+struct EpubTextSelection {
+    chapter_idx: usize,
+    block_idx: usize,
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+enum OpenDocState {
+    Pdf {
+        id: String,
+        file_name: String,
+        path: String,
+        title: String,
+        handle: PdfDocumentHandle,
+        current_page: usize,
+        zoom: f32,
+        search_hits: Vec<usize>,
+    },
+    Epub {
+        id: String,
+        file_name: String,
+        path: String,
+        title: String,
+        author: String,
+        chapters: Vec<EpubChapter>,
+        toc: Vec<EpubTocItem>,
+        current_chapter: usize,
+    },
+}
+
+impl OpenDocState {
+    fn id(&self) -> &str {
+        match self {
+            OpenDocState::Pdf { id, .. } | OpenDocState::Epub { id, .. } => id,
+        }
+    }
+
+    fn kind_badge(&self) -> &'static str {
+        match self {
+            OpenDocState::Pdf { .. } => "PDF",
+            OpenDocState::Epub { .. } => "EPUB",
+        }
+    }
+
+    fn file_name(&self) -> &str {
+        match self {
+            OpenDocState::Pdf { file_name, .. } | OpenDocState::Epub { file_name, .. } => file_name,
+        }
+    }
+
+    fn title(&self) -> &str {
+        match self {
+            OpenDocState::Pdf { title, .. } | OpenDocState::Epub { title, .. } => title,
+        }
+    }
+
+    fn is_pdf(&self) -> bool {
+        matches!(self, OpenDocState::Pdf { .. })
+    }
+}
+
+pub struct AuroraApp {
+    focus_handle: FocusHandle,
+    settings: AppSettings,
+    palette: ThemePalette,
+    docs: Vec<OpenDocState>,
+    active_doc_id: String,
+    sidebar_open: bool,
+    pdf_side_tab: PdfSideTab,
+    capture_mode: bool,
+    search_open: bool,
+    search_query: String,
+    split_ratio: f32,
+    settings_tab: Option<SettingsTab>,
+
+    // Drag states
+    dragging_split: bool,
+    split_container_bounds: Bounds<Pixels>,
+    dragging_composer: bool,
+    composer_drag_start_y: f32,
+    composer_drag_start_h: f32,
+    composer_height: f32,
+
+    // PDF interaction state
+    page_bounds_map: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    pdf_drag_selecting: bool,
+    pdf_selection: Option<PdfDragSelection>,
+    crop_dragging: bool,
+    crop_drag: Option<CropDragState>,
+    captured_crop: Option<CapturedCrop>,
+    pdf_scroll_handle: ScrollHandle,
+    pdf_thumbs_scroll_handle: ScrollHandle,
+
+    // EPUB interaction state
+    epub_block_layouts: Rc<RefCell<HashMap<(usize, usize), (TextLayout, String)>>>,
+    epub_drag_selecting: bool,
+    epub_anchor_byte: Option<usize>,
+    epub_selection: Option<EpubTextSelection>,
+    epub_scroll_handle: ScrollHandle,
+
+    // Context menu & AI workspace
+    context_menu: Option<SelectionContextMenuState>,
+    wry_manager: Rc<RefCell<WryProviderManager>>,
+    local_messages: Vec<LocalUiMessage>,
+    local_busy: bool,
+    local_chat_scroll_handle: ScrollHandle,
+    copied_msg_id: Option<String>,
+    cloud_notice: String,
+    status_error: Option<String>,
+    loading_doc: bool,
+
+    // Settings UI state
+    system_fonts: Vec<String>,
+    sessions: Vec<ProviderSessionInfo>,
+    detected_models: Vec<String>,
+    loading_models: bool,
+    ping_result: String,
+    ui_font_dropdown_open: bool,
+    epub_font_dropdown_open: bool,
+    local_model_dropdown_open: bool,
+
+    // Input entities
+    search_input: Entity<InputState>,
+    composer_input: Entity<InputState>,
+    custom_hex_input: Entity<InputState>,
+    local_base_url_input: Entity<InputState>,
+    local_model_input: Entity<InputState>,
+    new_cmd_label_input: Entity<InputState>,
+    new_cmd_template_input: Entity<InputState>,
+    cmd_template_inputs: HashMap<String, Entity<InputState>>,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for AuroraApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl AuroraApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = load_settings();
+        let palette = ThemePalette::from_settings(&settings);
+        sync_gpui_component_theme(&palette, cx);
+
+        let mut fonts = cx.text_system().all_font_names();
+        if fonts.is_empty() {
+            fonts = FALLBACK_SYSTEM_FONTS.iter().map(|s| (*s).to_string()).collect();
+        }
+        fonts.sort();
+        fonts.dedup();
+
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索 PDF 关键词…"));
+        let composer_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .placeholder("向本地模型提问当前文档内容… (Enter 发送，Shift+Enter 换行)")
+        });
+        let custom_hex_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("#348e9b");
+            st.set_value(settings.custom_accent_hex.clone(), window, cx);
+            st
+        });
+        let local_base_url_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("http://127.0.0.1:11434");
+            st.set_value(settings.local_base_url.clone(), window, cx);
+            st
+        });
+        let local_model_input = cx.new(|cx| {
+            let mut st =
+                InputState::new(window, cx).placeholder("或手动输入模型名称（如 qwen2.5-vl:7b）");
+            st.set_value(settings.local_model.clone(), window, cx);
+            st
+        });
+        let new_cmd_label_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("新增菜单名称（如：生成复习卡片）"));
+        let new_cmd_template_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("指令模板（支持 {{selection}} / {{book_title}} / {{page}}）")
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &search_input,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = state.read(cx).value().to_string();
+                    this.update_search_query(q, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &custom_hex_input,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = state.read(cx).value().to_string();
+                    this.settings.custom_accent_hex = val.clone();
+                    if parse_hex_rgb(&val).is_some() {
+                        this.settings.use_custom_accent = true;
+                        this.apply_settings_change(cx);
+                    }
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &local_base_url_input,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.settings.local_base_url = state.read(cx).value().to_string();
+                    save_settings(&this.settings);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &local_model_input,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.settings.local_model = state.read(cx).value().to_string();
+                    save_settings(&this.settings);
+                }
+            },
+        ));
+
+        let wry_manager = Rc::new(RefCell::new(WryProviderManager::default()));
+        let sessions = wry_manager.borrow().get_sessions();
+
+        let mut app = Self {
+            focus_handle: cx.focus_handle(),
+            settings,
+            palette,
+            docs: Vec::new(),
+            active_doc_id: String::new(),
+            sidebar_open: true,
+            pdf_side_tab: PdfSideTab::Pages,
+            capture_mode: false,
+            search_open: false,
+            search_query: String::new(),
+            split_ratio: 0.56,
+            settings_tab: None,
+            dragging_split: false,
+            split_container_bounds: Bounds::default(),
+            dragging_composer: false,
+            composer_drag_start_y: 0.0,
+            composer_drag_start_h: DEFAULT_COMPOSER_HEIGHT,
+            composer_height: DEFAULT_COMPOSER_HEIGHT,
+            page_bounds_map: Rc::new(RefCell::new(HashMap::new())),
+            pdf_drag_selecting: false,
+            pdf_selection: None,
+            crop_dragging: false,
+            crop_drag: None,
+            captured_crop: None,
+            pdf_scroll_handle: ScrollHandle::new(),
+            pdf_thumbs_scroll_handle: ScrollHandle::new(),
+            epub_block_layouts: Rc::new(RefCell::new(HashMap::new())),
+            epub_drag_selecting: false,
+            epub_anchor_byte: None,
+            epub_selection: None,
+            epub_scroll_handle: ScrollHandle::new(),
+            context_menu: None,
+            wry_manager,
+            local_messages: Vec::new(),
+            local_busy: false,
+            local_chat_scroll_handle: ScrollHandle::new(),
+            copied_msg_id: None,
+            cloud_notice: String::new(),
+            status_error: None,
+            loading_doc: false,
+            system_fonts: fonts,
+            sessions,
+            detected_models: Vec::new(),
+            loading_models: false,
+            ping_result: String::new(),
+            ui_font_dropdown_open: false,
+            epub_font_dropdown_open: false,
+            local_model_dropdown_open: false,
+            search_input,
+            composer_input,
+            custom_hex_input,
+            local_base_url_input,
+            local_model_input,
+            new_cmd_label_input,
+            new_cmd_template_input,
+            cmd_template_inputs: HashMap::new(),
+            _subscriptions: subscriptions,
+        };
+        app.sync_command_template_inputs(window, cx);
+        app
+    }
+
+    fn apply_settings_change(&mut self, cx: &mut Context<Self>) {
+        self.palette = ThemePalette::from_settings(&self.settings);
+        sync_gpui_component_theme(&self.palette, cx);
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn sync_command_template_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut next_map = HashMap::new();
+        for cmd in &self.settings.context_commands {
+            let cmd_id = cmd.id.clone();
+            if let Some(existing) = self.cmd_template_inputs.get(&cmd_id) {
+                let cur_val = existing.read(cx).value().to_string();
+                if cur_val != cmd.template {
+                    existing.update(cx, |s, cx| s.set_value(cmd.template.clone(), window, cx));
+                }
+                next_map.insert(cmd_id, existing.clone());
+            } else {
+                let template = cmd.template.clone();
+                let entity = cx.new(|cx| {
+                    let mut st = InputState::new(window, cx).multi_line(true);
+                    st.set_value(template, window, cx);
+                    st
+                });
+                let id_for_sub = cmd_id.clone();
+                let sub = cx.subscribe_in(
+                    &entity,
+                    window,
+                    move |this, state, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let updated = state.read(cx).value().to_string();
+                            if let Some(item) = this
+                                .settings
+                                .context_commands
+                                .iter_mut()
+                                .find(|c| c.id == id_for_sub)
+                            {
+                                item.template = updated;
+                                save_settings(&this.settings);
+                            }
+                        }
+                    },
+                );
+                self._subscriptions.push(sub);
+                next_map.insert(cmd_id, entity);
+            }
+        }
+        self.cmd_template_inputs = next_map;
+    }
+
+    fn active_doc(&self) -> Option<&OpenDocState> {
+        self.docs
+            .iter()
+            .find(|d| d.id() == self.active_doc_id)
+            .or_else(|| self.docs.first())
+    }
+
+    fn active_doc_mut(&mut self) -> Option<&mut OpenDocState> {
+        let target_id = if self.docs.iter().any(|d| d.id() == self.active_doc_id) {
+            self.active_doc_id.clone()
+        } else {
+            self.docs.first()?.id().to_string()
+        };
+        self.docs.iter_mut().find(|d| d.id() == target_id)
+    }
+
+    fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = rfd::AsyncFileDialog::new()
+            .add_filter("PDF & EPUB 电子书", &["pdf", "epub"])
+            .set_parent(window);
+
+        cx.spawn(async move |this, cx| {
+            let Some(file) = dialog.pick_file().await else {
+                return;
+            };
+            let path = file.path().to_path_buf();
+            let _ = this.update(cx, |this, cx| {
+                this.loading_doc = true;
+                this.status_error = None;
+                cx.notify();
+            });
+
+            let load_result: Result<OpenDocState, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let loaded = load_document_from_path(&path)?;
+                    match loaded {
+                        LoadedDocument::Pdf {
+                            file_name,
+                            path,
+                            title,
+                            bytes,
+                        } => {
+                            let handle = PdfDocumentHandle::from_bytes(bytes)?;
+                            Ok(OpenDocState::Pdf {
+                                id: format!("doc-{}", now_millis()),
+                                file_name,
+                                path,
+                                title,
+                                handle,
+                                current_page: 1,
+                                zoom: 1.15,
+                                search_hits: Vec::new(),
+                            })
+                        }
+                        LoadedDocument::Epub {
+                            file_name,
+                            path,
+                            title,
+                            author,
+                            chapters,
+                            toc,
+                        } => Ok(OpenDocState::Epub {
+                            id: format!("doc-{}", now_millis()),
+                            file_name,
+                            path,
+                            title,
+                            author,
+                            chapters,
+                            toc,
+                            current_chapter: 0,
+                        }),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.loading_doc = false;
+                match load_result {
+                    Ok(doc) => {
+                        let id = doc.id().to_string();
+                        this.docs.push(doc);
+                        this.active_doc_id = id;
+                        this.capture_mode = false;
+                        this.pdf_selection = None;
+                        this.crop_drag = None;
+                        this.captured_crop = None;
+                        this.epub_selection = None;
+                        this.context_menu = None;
+                        this.pdf_scroll_handle.set_offset(Point::default());
+                        this.epub_scroll_handle.set_offset(Point::default());
+                        let q = this.search_query.clone();
+                        if !q.is_empty() {
+                            this.update_search_query(q, cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.status_error = Some(format!("打开文件失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn close_doc_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.docs.retain(|d| d.id() != id);
+        if self.active_doc_id == id {
+            self.active_doc_id = self
+                .docs
+                .last()
+                .map(|d| d.id().to_string())
+                .unwrap_or_default();
+        }
+        if self.docs.is_empty() {
+            self.capture_mode = false;
+            self.search_open = false;
+        }
+        self.pdf_selection = None;
+        self.crop_drag = None;
+        self.captured_crop = None;
+        self.epub_selection = None;
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    fn update_search_query(&mut self, q: String, cx: &mut Context<Self>) {
+        self.search_query = q.clone();
+        if let Some(OpenDocState::Pdf {
+            handle,
+            search_hits,
+            ..
+        }) = self.active_doc_mut()
+        {
+            *search_hits = handle.search_pages(&q);
+        }
+        cx.notify();
+    }
+
+    fn jump_to_pdf_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        if let Some(OpenDocState::Pdf {
+            handle,
+            current_page,
+            ..
+        }) = self.active_doc_mut()
+        {
+            let clamped = page.clamp(1, handle.num_pages.max(1));
+            *current_page = clamped;
+            self.pdf_scroll_handle.scroll_to_top_of_item(clamped - 1);
+            self.pdf_thumbs_scroll_handle.scroll_to_item(clamped - 1);
+            cx.notify();
+        }
+    }
+
+    fn jump_to_epub_chapter(&mut self, chapter_idx: usize, cx: &mut Context<Self>) {
+        if let Some(OpenDocState::Epub {
+            chapters,
+            current_chapter,
+            ..
+        }) = self.active_doc_mut()
+        {
+            if chapters.is_empty() {
+                return;
+            }
+            let clamped = chapter_idx.min(chapters.len() - 1);
+            *current_chapter = clamped;
+            self.epub_scroll_handle.scroll_to_top_of_item(clamped);
+            cx.notify();
+        }
+    }
+
+    fn select_provider(&mut self, provider: ProviderId, cx: &mut Context<Self>) {
+        self.settings.active_provider = provider;
+        if !provider.is_cloud() {
+            self.wry_manager.borrow_mut().hide_all();
+        }
+        self.apply_settings_change(cx);
+    }
+
+    fn open_settings(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.wry_manager.borrow_mut().hide_all();
+        self.settings_tab = Some(tab);
+        self.sessions = self.wry_manager.borrow().get_sessions();
+        self.sync_command_template_inputs(window, cx);
+        if tab == SettingsTab::Ai {
+            self.refresh_local_models(cx);
+        }
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_tab = None;
+        self.ui_font_dropdown_open = false;
+        self.epub_font_dropdown_open = false;
+        self.local_model_dropdown_open = false;
+        cx.notify();
+    }
+
+    fn set_cloud_notice(&mut self, notice: String, cx: &mut Context<Self>) {
+        self.cloud_notice = notice.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.cloud_notice == notice {
+                    this.cloud_notice.clear();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch_prompt_to_active_ai(
+        &mut self,
+        prompt_text: String,
+        command_label: Option<String>,
+        image_data_url: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let provider = self.settings.active_provider;
+        if provider == ProviderId::Local {
+            self.send_to_local_model(prompt_text, command_label, image_data_url, cx);
+            return;
+        }
+
+        let res = self
+            .wry_manager
+            .borrow()
+            .send_prompt(provider, &prompt_text, image_data_url.as_deref());
+        match res {
+            Ok(()) => {
+                self.set_cloud_notice(format!("✓ 已发送至 {}", provider.label()), cx);
+            }
+            Err(err) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(prompt_text));
+                let short: String = err.chars().take(26).collect();
+                self.set_cloud_notice(format!("提示词已复制到剪贴板 ({short})"), cx);
+            }
+        }
+    }
+
+    fn send_to_local_model(
+        &mut self,
+        prompt_text: String,
+        command_label: Option<String>,
+        image_data_url: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let ts = now_millis();
+        let user_msg_id = format!("u-{ts}");
+        let ai_msg_id = format!("a-{ts}");
+        let preview_render = image_data_url
+            .as_deref()
+            .and_then(decode_data_url_to_render_image);
+
+        let history_for_api: Vec<ApiChatMessage> = self
+            .local_messages
+            .iter()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| ApiChatMessage {
+                role: if m.is_user {
+                    "user".into()
+                } else {
+                    "assistant".into()
+                },
+                content: m.content.clone(),
+                image_base64: m.image_data_url.clone(),
+            })
+            .chain(std::iter::once(ApiChatMessage {
+                role: "user".into(),
+                content: prompt_text.clone(),
+                image_base64: image_data_url.clone(),
+            }))
+            .collect();
+
+        self.local_messages.push(LocalUiMessage {
+            id: user_msg_id,
+            is_user: true,
+            content: prompt_text,
+            command_label,
+            image_data_url,
+            image_render: preview_render,
+            tokens_per_sec: None,
+            streaming: false,
+            error: None,
+        });
+        self.local_messages.push(LocalUiMessage {
+            id: ai_msg_id.clone(),
+            is_user: false,
+            content: String::new(),
+            command_label: None,
+            image_data_url: None,
+            image_render: None,
+            tokens_per_sec: None,
+            streaming: true,
+            error: None,
+        });
+        self.local_busy = true;
+        self.local_chat_scroll_handle.scroll_to_bottom();
+        cx.notify();
+
+        let request = LocalChatRequest {
+            request_id: ai_msg_id.clone(),
+            kind: self.settings.local_kind.as_str().to_string(),
+            base_url: self.settings.local_base_url.clone(),
+            model: self.settings.local_model.clone(),
+            messages: history_for_api,
+            system_prompt: Some(self.settings.local_system_prompt.clone()),
+        };
+
+        let rx = spawn_local_llm_stream(request);
+        cx.spawn(async move |this, cx| {
+            while let Ok(chunk) = rx.recv().await {
+                let finished = chunk.done;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(msg) = this
+                        .local_messages
+                        .iter_mut()
+                        .find(|m| m.id == chunk.request_id)
+                    {
+                        if !chunk.delta.is_empty() {
+                            msg.content.push_str(&chunk.delta);
+                        }
+                        msg.streaming = !chunk.done;
+                        if chunk.error.is_some() {
+                            msg.error = chunk.error;
+                        }
+                        if chunk.tokens_per_sec.is_some() {
+                            msg.tokens_per_sec = chunk.tokens_per_sec;
+                        }
+                    }
+                    if finished {
+                        this.local_busy = false;
+                    }
+                    this.local_chat_scroll_handle.scroll_to_bottom();
+                    cx.notify();
+                });
+                if finished {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.local_busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_local_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.local_busy {
+            return;
+        }
+        let text = self.composer_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.composer_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.send_to_local_model(text, None, None, cx);
+    }
+
+    fn run_context_command(&mut self, cmd: &ContextCommand, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.take() else {
+            return;
+        };
+        let book_title = self
+            .active_doc()
+            .map(|d| d.title().to_string())
+            .unwrap_or_else(|| "当前文档".into());
+        let formatted = format_prompt_template(
+            &cmd.template,
+            &menu.selected_text,
+            &book_title,
+            &menu.page_or_chapter_label,
+        );
+        let label = format!("{} {}", cmd.icon, cmd.label);
+        self.dispatch_prompt_to_active_ai(formatted, Some(label), None, cx);
+    }
+
+    fn send_area_capture(
+        &mut self,
+        data_url: String,
+        custom_prompt: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self
+            .active_doc()
+            .map(|d| d.title().to_string())
+            .unwrap_or_else(|| "文档".into());
+        let prompt = custom_prompt.unwrap_or_else(|| {
+            format!("请结合《{title}》当前页上下文，帮我详细解释这张截图中的内容、图表或公式含义。")
+        });
+        self.captured_crop = None;
+        self.crop_drag = None;
+        self.dispatch_prompt_to_active_ai(prompt, Some("⛶ 区域截图提问".into()), Some(data_url), cx);
+    }
+
+    fn copy_area_capture(&mut self, data_url: String, cx: &mut Context<Self>) {
+        self.captured_crop = None;
+        self.crop_drag = None;
+        match copy_image_to_clipboard(data_url) {
+            Ok(()) => self.set_cloud_notice("✓ 选区截图已复制到系统剪贴板".into(), cx),
+            Err(err) => {
+                self.status_error = Some(format!("复制截图失败：{err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn refresh_local_models(&mut self, cx: &mut Context<Self>) {
+        self.loading_models = true;
+        let kind = self.settings.local_kind.as_str().to_string();
+        let base_url = self.settings.local_base_url.clone();
+        cx.notify();
+
+        let rx = spawn_test_connection(kind, base_url);
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.loading_models = false;
+                    if let Ok(status) = res {
+                        if status.ok {
+                            this.detected_models = status.models.clone();
+                            if !status.models.is_empty()
+                                && !status.models.contains(&this.settings.local_model)
+                            {
+                                this.settings.local_model = status.models[0].clone();
+                                save_settings(&this.settings);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn test_local_connection_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ping_result = "连接测试中…".into();
+        let kind = self.settings.local_kind.as_str().to_string();
+        let base_url = self.settings.local_base_url.clone();
+        cx.notify();
+
+        let rx = spawn_test_connection(kind, base_url);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    match res {
+                        Ok(status) => {
+                            if status.ok {
+                                this.detected_models = status.models.clone();
+                                if !status.models.is_empty()
+                                    && !status.models.contains(&this.settings.local_model)
+                                {
+                                    this.settings.local_model = status.models[0].clone();
+                                    this.local_model_input.update(cx, |s, cx| {
+                                        s.set_value(this.settings.local_model.clone(), window, cx);
+                                    });
+                                    save_settings(&this.settings);
+                                }
+                                this.ping_result = format!(
+                                    "✓ {} · 发现 {} 个模型",
+                                    status.message,
+                                    status.models.len()
+                                );
+                            } else {
+                                this.ping_result = format!("✕ {}", status.message);
+                            }
+                        }
+                        Err(err) => {
+                            this.ping_result = format!("✕ {err}");
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn add_context_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let label = self.new_cmd_label_input.read(cx).value().trim().to_string();
+        if label.is_empty() {
+            return;
+        }
+        let raw_tpl = self
+            .new_cmd_template_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let template = if raw_tpl.is_empty() {
+            format!("{label}：\n\n{{{{selection}}}}")
+        } else {
+            raw_tpl
+        };
+        self.settings.context_commands.push(ContextCommand {
+            id: format!("cmd-{}", now_millis()),
+            icon: "✦".into(),
+            label,
+            template,
+            shortcut: None,
+            is_default: false,
+        });
+        self.new_cmd_label_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_cmd_template_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.sync_command_template_inputs(window, cx);
+        self.apply_settings_change(cx);
+    }
+
+    fn handle_page_norm_pos(&self, page_number: usize, pos: Point<Pixels>) -> Option<(f32, f32)> {
+        let bounds = self.page_bounds_map.borrow().get(&page_number).copied()?;
+        let w = f32::from(bounds.size.width);
+        let h = f32::from(bounds.size.height);
+        if w <= 1.0 || h <= 1.0 {
+            return None;
+        }
+        let nx = ((f32::from(pos.x) - f32::from(bounds.origin.x)) / w).clamp(0.0, 1.0);
+        let ny = ((f32::from(pos.y) - f32::from(bounds.origin.y)) / h).clamp(0.0, 1.0);
+        Some((nx, ny))
+    }
+
+    fn finish_pdf_or_crop_drag(&mut self, cx: &mut Context<Self>) {
+        if self.pdf_drag_selecting {
+            self.pdf_drag_selecting = false;
+            if let Some((page_num, start_norm, current_norm)) = self
+                .pdf_selection
+                .as_ref()
+                .map(|s| (s.page_number, s.start_norm, s.current_norm))
+            {
+                let next_sel = match self.active_doc() {
+                    Some(OpenDocState::Pdf { handle, .. }) => {
+                        handle.select_text_between_points(page_num, start_norm, current_norm)
+                    }
+                    _ => None,
+                };
+                if let Some(sel_state) = &mut self.pdf_selection {
+                    sel_state.selection = next_sel;
+                    if sel_state
+                        .selection
+                        .as_ref()
+                        .map(|s| s.text.trim().is_empty())
+                        .unwrap_or(true)
+                    {
+                        self.pdf_selection = None;
+                    }
+                }
+            }
+            cx.notify();
+        }
+
+        if self.crop_dragging {
+            self.crop_dragging = false;
+            if let Some(crop) = self.crop_drag.clone() {
+                let rect = crop.norm_rect();
+                let page_size_px = self
+                    .page_bounds_map
+                    .borrow()
+                    .get(&crop.page_number)
+                    .map(|b| (f32::from(b.size.width), f32::from(b.size.height)))
+                    .unwrap_or((595.0, 842.0));
+                if rect.w * page_size_px.0 >= 14.0 && rect.h * page_size_px.1 >= 14.0 {
+                    let zoom = match self.active_doc() {
+                        Some(OpenDocState::Pdf { zoom, .. }) => *zoom,
+                        _ => 1.15,
+                    };
+                    if let Some(OpenDocState::Pdf { handle, .. }) = self.active_doc_mut() {
+                        match handle.crop_region_to_png_data_url(crop.page_number, rect, zoom) {
+                            Ok(data_url) => {
+                                self.captured_crop = Some(CapturedCrop {
+                                    page_number: crop.page_number,
+                                    norm_rect: rect,
+                                    data_url,
+                                });
+                            }
+                            Err(err) => {
+                                self.status_error = Some(err);
+                            }
+                        }
+                    }
+                } else {
+                    self.crop_drag = None;
+                }
+            }
+            cx.notify();
+        }
+
+        if self.epub_drag_selecting {
+            self.epub_drag_selecting = false;
+            self.epub_anchor_byte = None;
+            cx.notify();
+        }
+
+        if self.dragging_split || self.dragging_composer {
+            self.dragging_split = false;
+            self.dragging_composer = false;
+            cx.notify();
+        }
+    }
+
+    fn update_drag_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.dragging_split {
+            let w = f32::from(self.split_container_bounds.size.width);
+            if w > 100.0 {
+                let ratio =
+                    ((f32::from(pos.x) - f32::from(self.split_container_bounds.origin.x)) / w)
+                        .clamp(0.35, 0.72);
+                if (ratio - self.split_ratio).abs() > 0.002 {
+                    self.split_ratio = ratio;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        if self.dragging_composer {
+            let delta = self.composer_drag_start_y - f32::from(pos.y);
+            self.composer_height = (self.composer_drag_start_h + delta)
+                .clamp(MIN_COMPOSER_HEIGHT, MAX_COMPOSER_HEIGHT);
+            cx.notify();
+            return;
+        }
+
+        if self.pdf_drag_selecting {
+            if let Some((page_num, start)) = self
+                .pdf_selection
+                .as_ref()
+                .map(|s| (s.page_number, s.start_norm))
+            {
+                if let Some(norm) = self.handle_page_norm_pos(page_num, pos) {
+                    let next_sel = match self.active_doc() {
+                        Some(OpenDocState::Pdf { handle, .. }) => {
+                            handle.select_text_between_points(page_num, start, norm)
+                        }
+                        _ => None,
+                    };
+                    if let Some(sel_mut) = &mut self.pdf_selection {
+                        sel_mut.current_norm = norm;
+                        sel_mut.selection = next_sel;
+                    }
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        if self.crop_dragging {
+            if let Some(page_num) = self.crop_drag.as_ref().map(|c| c.page_number) {
+                if let Some(norm) = self.handle_page_norm_pos(page_num, pos) {
+                    if let Some(crop) = &mut self.crop_drag {
+                        crop.current_norm = norm;
+                    }
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        if self.epub_drag_selecting {
+            if let (Some(sel), Some(anchor)) = (&self.epub_selection, self.epub_anchor_byte) {
+                let key = (sel.chapter_idx, sel.block_idx);
+                if let Some((layout, text)) = self.epub_block_layouts.borrow().get(&key).cloned() {
+                    let raw_idx = match layout.index_for_position(pos) {
+                        Ok(i) | Err(i) => i,
+                    };
+                    let idx = clamp_char_boundary(&text, raw_idx);
+                    let start = anchor.min(idx);
+                    let end = anchor.max(idx);
+                    if start < end {
+                        let slice = text[start..end].to_string();
+                        self.epub_selection = Some(EpubTextSelection {
+                            chapter_idx: key.0,
+                            block_idx: key.1,
+                            start,
+                            end,
+                            text: slice,
+                        });
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_top_chrome(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        let active_doc = self.active_doc();
+        let active_doc_id = active_doc.map(|d| d.id().to_string()).unwrap_or_default();
+
+        let left_pad = if cfg!(target_os = "macos") {
+            px(82.0)
+        } else {
+            px(12.0)
+        };
+
+        div()
+            .h(px(44.0))
+            .w_full()
+            .flex_shrink_0()
+            .pl(left_pad)
+            .pr(px(12.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .bg(p.chrome_bg)
+            .border_b_1()
+            .border_color(p.line)
+            // Left: Brand Logo + Open Document Tabs + Open Button
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .child(
+                        img("aurora.svg")
+                            .size(px(22.0))
+                            .rounded(px(6.0))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .id("doc-tabs-strip")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .overflow_x_scroll()
+                            .children(self.docs.iter().map(|doc| {
+                                let doc_id = doc.id().to_string();
+                                let doc_id_close = doc_id.clone();
+                                let is_active = doc_id == active_doc_id;
+                                let ext = doc.kind_badge();
+                                let fname = doc.file_name().to_string();
+
+                                div()
+                                    .id(SharedString::from(format!("tab-{doc_id}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .h(px(28.0))
+                                    .max_w(px(190.0))
+                                    .px(px(9.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(if is_active {
+                                        p.line
+                                    } else {
+                                        gpui::transparent_black().into()
+                                    })
+                                    .bg(if is_active {
+                                        p.card_bg
+                                    } else {
+                                        gpui::transparent_black().into()
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_active { p.ink } else { p.muted })
+                                    .cursor_pointer()
+                                    .hover(|this| {
+                                        this.bg(p.with_alpha(p.accent, 0.08)).text_color(p.ink)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.active_doc_id = doc_id.clone();
+                                        this.capture_mode = false;
+                                        this.pdf_selection = None;
+                                        this.crop_drag = None;
+                                        this.captured_crop = None;
+                                        this.epub_selection = None;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .px(px(4.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(p.soft_accent)
+                                            .text_color(p.accent)
+                                            .text_size(px(9.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .flex_shrink_0()
+                                            .child(ext),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .child(fname),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("close-{doc_id_close}")))
+                                            .px(px(2.0))
+                                            .text_size(px(11.0))
+                                            .text_color(p.muted)
+                                            .hover(|this| this.text_color(p.ink))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.close_doc_tab(&doc_id_close, cx);
+                                            }))
+                                            .child("✕"),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("open-file-btn")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(28.0))
+                            .px(px(9.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(p.with_alpha(p.accent, 0.35))
+                            .bg(p.with_alpha(p.accent, 0.06))
+                            .text_color(p.accent)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .cursor_pointer()
+                            .hover(|this| this.bg(p.with_alpha(p.accent, 0.14)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_file_dialog(window, cx);
+                            }))
+                            .child(if self.loading_doc {
+                                "加载中…"
+                            } else {
+                                "＋ 打开文件"
+                            }),
+                    ),
+            )
+            // Center: Context-Sensitive PDF / EPUB Controls
+            .when_some(active_doc, |el, doc| match doc {
+                OpenDocState::Pdf {
+                    handle,
+                    current_page,
+                    zoom,
+                    ..
+                } => {
+                    let cur_page = *current_page;
+                    let total = handle.num_pages;
+                    let cur_zoom = *zoom;
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .h(px(28.0))
+                            .px(px(4.0))
+                            .rounded(px(8.0))
+                            .bg(p.with_alpha(p.accent, 0.07))
+                            .border_1()
+                            .border_color(p.line)
+                            .flex_shrink_0()
+                            .child(self.ctrl_btn(
+                                "pdf-sidebar-toggle",
+                                "◧ 目录",
+                                self.sidebar_open,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.sidebar_open = !this.sidebar_open;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.ctrl_sep())
+                            .child(self.ctrl_btn(
+                                "pdf-prev-page",
+                                "‹",
+                                false,
+                                cur_page <= 1,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.jump_to_pdf_page(cur_page.saturating_sub(1).max(1), cx);
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .px(px(4.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.ink)
+                                    .child(format!("{cur_page} / {total}")),
+                            )
+                            .child(self.ctrl_btn(
+                                "pdf-next-page",
+                                "›",
+                                false,
+                                cur_page >= total,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.jump_to_pdf_page((cur_page + 1).min(total), cx);
+                                }),
+                            ))
+                            .child(self.ctrl_sep())
+                            .child(self.ctrl_btn(
+                                "pdf-zoom-out",
+                                "−",
+                                false,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(OpenDocState::Pdf { zoom, .. }) =
+                                        this.active_doc_mut()
+                                    {
+                                        *zoom = (*zoom - 0.15).max(MIN_PDF_ZOOM);
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .px(px(4.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.ink)
+                                    .child(format!("{}%", (cur_zoom * 100.0).round() as i32)),
+                            )
+                            .child(self.ctrl_btn(
+                                "pdf-zoom-in",
+                                "+",
+                                false,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(OpenDocState::Pdf { zoom, .. }) =
+                                        this.active_doc_mut()
+                                    {
+                                        *zoom = (*zoom + 0.15).min(MAX_PDF_ZOOM);
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(self.ctrl_sep())
+                            .child(self.ctrl_btn(
+                                "pdf-mode-select",
+                                "✎ 划词",
+                                !self.capture_mode,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.capture_mode = false;
+                                    this.crop_drag = None;
+                                    this.captured_crop = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.ctrl_btn(
+                                "pdf-mode-capture",
+                                "⛶ 截图",
+                                self.capture_mode,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.capture_mode = !this.capture_mode;
+                                    this.pdf_selection = None;
+                                    this.crop_drag = None;
+                                    this.captured_crop = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                }
+                OpenDocState::Epub {
+                    chapters,
+                    current_chapter,
+                    ..
+                } => {
+                    let ch_num = *current_chapter + 1;
+                    let total_ch = chapters.len();
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .h(px(28.0))
+                            .px(px(4.0))
+                            .rounded(px(8.0))
+                            .bg(p.with_alpha(p.accent, 0.07))
+                            .border_1()
+                            .border_color(p.line)
+                            .flex_shrink_0()
+                            .child(self.ctrl_btn(
+                                "epub-sidebar-toggle",
+                                "◧ 目录",
+                                self.sidebar_open,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.sidebar_open = !this.sidebar_open;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.ctrl_sep())
+                            .child(
+                                div()
+                                    .px(px(4.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.ink)
+                                    .child(format!("Ch.{ch_num} / {total_ch}")),
+                            )
+                            .child(self.ctrl_sep())
+                            .child(self.ctrl_btn(
+                                "epub-layout-dual",
+                                "双栏",
+                                self.settings.epub_layout == EpubLayoutMode::Dual,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.settings.epub_layout = EpubLayoutMode::Dual;
+                                    this.apply_settings_change(cx);
+                                }),
+                            ))
+                            .child(self.ctrl_btn(
+                                "epub-layout-flow",
+                                "流式",
+                                self.settings.epub_layout == EpubLayoutMode::Flow,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.settings.epub_layout = EpubLayoutMode::Flow;
+                                    this.apply_settings_change(cx);
+                                }),
+                            ))
+                            .child(self.ctrl_sep())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(4.0))
+                                    .children(EpubPaperTheme::ALL.into_iter().map(|paper| {
+                                        let active = self.settings.epub_paper == paper;
+                                        div()
+                                            .id(SharedString::from(format!("paper-{}", paper.label())))
+                                            .size(px(14.0))
+                                            .rounded_full()
+                                            .bg(paper.dot_bg_color())
+                                            .border_2()
+                                            .border_color(if active {
+                                                p.accent
+                                            } else {
+                                                rgb(0x88a2a7)
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.epub_paper = paper;
+                                                this.apply_settings_change(cx);
+                                            }))
+                                    })),
+                            ),
+                    )
+                }
+            })
+            // Right: Search + Settings
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .when(
+                        self.search_open && active_doc.map(|d| d.is_pdf()).unwrap_or(false),
+                        |el| {
+                            el.child(
+                                div()
+                                    .w(px(138.0))
+                                    .h(px(28.0))
+                                    .child(Input::new(&self.search_input)),
+                            )
+                        },
+                    )
+                    .when(active_doc.map(|d| d.is_pdf()).unwrap_or(false), |el| {
+                        el.child(self.icon_pill_btn(
+                            "toggle-search-btn",
+                            "🔍 搜索",
+                            cx.listener(|this, _, window, cx| {
+                                this.search_open = !this.search_open;
+                                if this.search_open {
+                                    this.search_input.update(cx, |s, cx| s.focus(window, cx));
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(self.icon_pill_btn(
+                        "open-settings-btn",
+                        "⚙ 设置",
+                        cx.listener(|this, _, window, cx| {
+                            this.open_settings(SettingsTab::Appearance, window, cx);
+                        }),
+                    )),
+            )
+    }
+
+    fn ctrl_btn(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        active: bool,
+        disabled: bool,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let p = &self.palette;
+        let bg = if active {
+            p.accent
+        } else {
+            gpui::transparent_black().into()
+        };
+        let fg = if active { p.on_accent } else { p.soft_ink };
+
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(22.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .bg(bg)
+            .text_color(fg)
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(disabled, |el| el.opacity(0.45))
+            .when(!disabled, |el| {
+                el.cursor_pointer()
+                    .when(!active, |h| {
+                        let hover_bg = p.with_alpha(p.accent, 0.12);
+                        let hover_fg = p.ink;
+                        h.hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                    })
+                    .on_click(on_click)
+            })
+            .child(label.into())
+    }
+
+    fn ctrl_sep(&self) -> impl IntoElement {
+        div().w(px(1.0)).h(px(14.0)).bg(self.palette.line)
+    }
+
+    fn icon_pill_btn(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let p = &self.palette;
+        let border_hover = p.accent;
+        let ink_hover = p.ink;
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.card_bg)
+            .text_color(p.soft_ink)
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(move |s| s.border_color(border_hover).text_color(ink_hover))
+            .on_click(on_click)
+            .child(label.into())
+    }
+
+    fn render_empty_reader_stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        div()
+            .flex_1()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(28.0))
+            .child(
+                div()
+                    .w(px(440.0))
+                    .max_w_full()
+                    .p(px(28.0))
+                    .rounded(px(18.0))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.line)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        img("aurora.svg")
+                            .size(px(72.0))
+                            .rounded(px(18.0)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.ink)
+                            .child("AuroraPDF · 智能体协同阅读器"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.soft_ink)
+                            .text_center()
+                            .line_height(relative(1.65))
+                            .child("打开本地 PDF 或 EPUB 电子书，划词右键或框选截图即可联动右侧豆包、DeepSeek、ChatGPT、Gemini 与本地 LLM。"),
+                    )
+                    .when_some(self.status_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(0xfde8ea))
+                                .text_size(px(11.5))
+                                .text_color(rgb(0xc54758))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("empty-open-btn")
+                            .mt(px(6.0))
+                            .px(px(18.0))
+                            .py(px(9.0))
+                            .rounded(px(9.0))
+                            .bg(p.accent)
+                            .text_color(p.on_accent)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::BOLD)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.accent_deep))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_file_dialog(window, cx);
+                            }))
+                            .child("＋ 打开 PDF / EPUB 文件 (⌘O)"),
+                    ),
+            )
+    }
+
+    fn render_pdf_viewer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette.clone();
+        let scale_factor = window.scale_factor();
+        let sidebar_open = self.sidebar_open;
+        let side_tab = self.pdf_side_tab;
+        let search_query = self.search_query.clone();
+        let capture_mode = self.capture_mode;
+        let thumb_top = self.pdf_thumbs_scroll_handle.top_item() + 1;
+        let stage_top = self.pdf_scroll_handle.top_item() + 1;
+
+        let Some(OpenDocState::Pdf {
+            handle,
+            current_page,
+            zoom,
+            search_hits,
+            ..
+        }) = self.active_doc_mut()
+        else {
+            return div().into_any_element();
+        };
+
+        let cur_page = *current_page;
+        let cur_zoom = *zoom;
+        let num_pages = handle.num_pages;
+        let hits = search_hits.clone();
+        let outline_nodes = flatten_outline(&handle.outline, 0);
+
+        // Rasterize thumbnails near viewport + first 16 pages lazily.
+        let mut rendered_thumbs: HashMap<usize, RenderedPageBitmap> = HashMap::new();
+        for page_num in 1..=num_pages {
+            let near_thumb = page_num <= 12
+                || (page_num >= thumb_top.saturating_sub(4) && page_num <= thumb_top + 14)
+                || (page_num >= cur_page.saturating_sub(2) && page_num <= cur_page + 2);
+            if near_thumb {
+                if let Ok(bmp) = handle.render_thumbnail(page_num) {
+                    rendered_thumbs.insert(page_num, bmp);
+                }
+            }
+        }
+
+        // Rasterize main PDF pages around current_page and scroll viewport.
+        let mut rendered_pages: HashMap<usize, RenderedPageBitmap> = HashMap::new();
+        let mut page_sizes: Vec<(usize, f32, f32)> = Vec::with_capacity(num_pages);
+        for page_num in 1..=num_pages {
+            let sz = handle.page_size(page_num);
+            page_sizes.push((page_num, sz.width * cur_zoom, sz.height * cur_zoom));
+            let near_stage = (page_num >= cur_page.saturating_sub(2) && page_num <= cur_page + 3)
+                || (page_num >= stage_top.saturating_sub(2) && page_num <= stage_top + 3);
+            if near_stage {
+                if let Ok(bmp) = handle.render_page(page_num, cur_zoom, scale_factor) {
+                    rendered_pages.insert(page_num, bmp);
+                }
+            }
+        }
+
+        let pdf_sel = self.pdf_selection.clone();
+        let crop_drag = self.crop_drag.clone();
+        let captured_crop = self.captured_crop.clone();
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .size_full()
+            .flex()
+            .overflow_hidden()
+            // Sidebar
+            .when(sidebar_open, |el| {
+                el.child(
+                    div()
+                        .w(px(184.0))
+                        .flex_shrink_0()
+                        .h_full()
+                        .bg(p.sidebar_bg)
+                        .border_r_1()
+                        .border_color(p.line)
+                        .p(px(10.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(2.0))
+                                .p(px(2.0))
+                                .rounded(px(7.0))
+                                .bg(p.with_alpha(p.accent, 0.08))
+                                .child(self.side_tab_btn(
+                                    "side-tab-pages",
+                                    "缩略图",
+                                    side_tab == PdfSideTab::Pages,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pdf_side_tab = PdfSideTab::Pages;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.side_tab_btn(
+                                    "side-tab-outline",
+                                    "目录",
+                                    side_tab == PdfSideTab::Outline,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pdf_side_tab = PdfSideTab::Outline;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .when(search_query.trim().chars().count() >= 2, |sb| {
+                            sb.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(p.with_alpha(p.accent, 0.09))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(p.ink)
+                                            .child(format!("搜索命中：{} 页", hits.len())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.0))
+                                            .children(hits.iter().map(|&hit_p| {
+                                                let active = hit_p == cur_page;
+                                                div()
+                                                    .id(SharedString::from(format!("hit-{hit_p}")))
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(if active { p.accent } else { p.card_bg })
+                                                    .text_color(if active { p.on_accent } else { p.ink })
+                                                    .text_size(px(10.5))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.jump_to_pdf_page(hit_p, cx);
+                                                    }))
+                                                    .child(format!("P.{hit_p}"))
+                                            })),
+                                    ),
+                            )
+                        })
+                        .child(if side_tab == PdfSideTab::Pages {
+                            div()
+                                .id("pdf-thumb-scroll")
+                                .track_scroll(&self.pdf_thumbs_scroll_handle)
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(10.0))
+                                .vertical_scrollbar(&self.pdf_thumbs_scroll_handle)
+                                .children(page_sizes.iter().map(|&(page_num, w, h)| {
+                                    let active = page_num == cur_page;
+                                    let aspect_h = if w > 0.0 {
+                                        (THUMB_LOGICAL_WIDTH as f32 * (h / w)).round().max(40.0)
+                                    } else {
+                                        175.0
+                                    };
+                                    let thumb_img = rendered_thumbs.get(&page_num).cloned();
+
+                                    div()
+                                        .id(SharedString::from(format!("thumb-{page_num}")))
+                                        .w_full()
+                                        .p(px(7.0))
+                                        .rounded(px(9.0))
+                                        .border_1()
+                                        .border_color(if active {
+                                            p.accent
+                                        } else {
+                                            gpui::transparent_black().into()
+                                        })
+                                        .bg(if active {
+                                            p.card_bg
+                                        } else {
+                                            gpui::transparent_black().into()
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(p.soft_accent))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.jump_to_pdf_page(page_num, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(THUMB_LOGICAL_WIDTH as f32))
+                                                .h(px(aspect_h))
+                                                .bg(rgb(0xffffff))
+                                                .rounded(px(5.0))
+                                                .border_1()
+                                                .border_color(rgb(0xd4e4e6))
+                                                .overflow_hidden()
+                                                .when_some(thumb_img, |frame, bmp| {
+                                                    frame.child(
+                                                        img(bmp.render_image)
+                                                            .w(px(THUMB_LOGICAL_WIDTH as f32))
+                                                            .h(px(aspect_h)),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(if active {
+                                                    FontWeight::BOLD
+                                                } else {
+                                                    FontWeight::SEMIBOLD
+                                                })
+                                                .text_color(if active { p.accent } else { p.soft_ink })
+                                                .child(format!("第 {page_num} 页")),
+                                        )
+                                }))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("pdf-outline-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .when(outline_nodes.is_empty(), |list| {
+                                    list.child(
+                                        div()
+                                            .p(px(8.0))
+                                            .text_size(px(11.5))
+                                            .text_color(p.muted)
+                                            .child("该 PDF 未内置大纲书签，可切换「缩略图」快速跳转。"),
+                                    )
+                                })
+                                .children(outline_nodes.into_iter().enumerate().map(
+                                    |(idx, (depth, title, target_page))| {
+                                        let active = target_page == Some(cur_page);
+                                        div()
+                                            .id(SharedString::from(format!("outline-{idx}")))
+                                            .w_full()
+                                            .py(px(6.0))
+                                            .pr(px(8.0))
+                                            .pl(px(8.0 + (depth as f32 * 10.0)))
+                                            .rounded(px(6.0))
+                                            .bg(if active {
+                                                p.soft_accent
+                                            } else {
+                                                gpui::transparent_black().into()
+                                            })
+                                            .text_size(px(11.5))
+                                            .text_color(if active { p.accent } else { p.soft_ink })
+                                            .font_weight(if active {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .truncate()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(p.soft_accent))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(pg) = target_page {
+                                                    this.jump_to_pdf_page(pg, cx);
+                                                }
+                                            }))
+                                            .child(title)
+                                    },
+                                ))
+                                .into_any_element()
+                        }),
+                )
+            })
+            // Main PDF Scroll Stage
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .h_full()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .when(capture_mode, |el| {
+                        el.child(
+                            div()
+                                .mx_auto()
+                                .mt(px(8.0))
+                                .px(px(14.0))
+                                .py(px(6.0))
+                                .rounded_full()
+                                .bg(p.accent)
+                                .text_color(p.on_accent)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::BOLD)
+                                .child("⛶ 图片框选模式已启用：在任意页面按住左键拖拽选区，松开即可截图发给右侧模型（Esc 退出）"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("pdf-scroll-stage")
+                            .track_scroll(&self.pdf_scroll_handle)
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_scroll()
+                            .p(px(18.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(12.0))
+                            .vertical_scrollbar(&self.pdf_scroll_handle)
+                            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                                if ev.modifiers.platform || ev.modifiers.control {
+                                    let delta = ev.delta.pixel_delta(px(20.0));
+                                    let dy = f32::from(delta.y);
+                                    if let Some(OpenDocState::Pdf { zoom, .. }) =
+                                        this.active_doc_mut()
+                                    {
+                                        *zoom = (*zoom * (dy * 0.004).exp())
+                                            .clamp(MIN_PDF_ZOOM, MAX_PDF_ZOOM);
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
+                                let top_page = this.pdf_scroll_handle.top_item() + 1;
+                                if let Some(OpenDocState::Pdf {
+                                    handle,
+                                    current_page,
+                                    ..
+                                }) = this.active_doc_mut()
+                                {
+                                    let clamped = top_page.clamp(1, handle.num_pages.max(1));
+                                    if *current_page != clamped {
+                                        *current_page = clamped;
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                            .children(page_sizes.into_iter().map(|(page_num, box_w, box_h)| {
+                                let bmp = rendered_pages.get(&page_num).cloned();
+                                let page_bounds_map = self.page_bounds_map.clone();
+                                let active_sel = pdf_sel
+                                    .as_ref()
+                                    .filter(|s| s.page_number == page_num)
+                                    .and_then(|s| s.selection.clone());
+                                let active_crop_rect = crop_drag
+                                    .as_ref()
+                                    .filter(|c| c.page_number == page_num)
+                                    .map(|c| c.norm_rect());
+                                let active_captured = captured_crop
+                                    .as_ref()
+                                    .filter(|c| c.page_number == page_num)
+                                    .cloned();
+
+                                div()
+                                    .id(SharedString::from(format!("pdf-page-{page_num}")))
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .w(px(box_w))
+                                    .h(px(box_h))
+                                    .bg(rgb(0xffffff))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(0xdbe8ea))
+                                    .cursor(if capture_mode {
+                                        CursorStyle::Crosshair
+                                    } else {
+                                        CursorStyle::IBeam
+                                    })
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                page_bounds_map
+                                                    .borrow_mut()
+                                                    .insert(page_num, bounds);
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .size_full(),
+                                    )
+                                    .when_some(bmp, |box_el, bitmap| {
+                                        box_el.child(
+                                            img(bitmap.render_image)
+                                                .w(px(box_w))
+                                                .h(px(box_h))
+                                                .rounded(px(6.0)),
+                                        )
+                                    })
+                                    // Text selection highlight rectangles
+                                    .when_some(active_sel.clone(), |box_el, sel| {
+                                        box_el.children(sel.line_rects.into_iter().map(|r| {
+                                            div()
+                                                .absolute()
+                                                .left(px(r.x * box_w))
+                                                .top(px(r.y * box_h))
+                                                .w(px((r.w * box_w).max(2.0)))
+                                                .h(px((r.h * box_h).max(4.0)))
+                                                .rounded(px(2.0))
+                                                .bg(p.with_alpha(p.accent, 0.30))
+                                        }))
+                                    })
+                                    // Area capture overlay rectangle + floating action bar
+                                    .when(capture_mode, |box_el| {
+                                        box_el.when_some(active_crop_rect, |el, rect| {
+                                            let cx_px = rect.x * box_w;
+                                            let cy_px = rect.y * box_h;
+                                            let cw_px = rect.w * box_w;
+                                            let ch_px = rect.h * box_h;
+                                            if cw_px <= 4.0 || ch_px <= 4.0 {
+                                                return el;
+                                            }
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .left(px(cx_px))
+                                                    .top(px(cy_px))
+                                                    .w(px(cw_px))
+                                                    .h(px(ch_px))
+                                                    .border_2()
+                                                    .border_color(p.accent)
+                                                    .bg(p.with_alpha(p.accent, 0.14))
+                                                    .rounded(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(-22.0))
+                                                            .left(px(0.0))
+                                                            .px(px(7.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(p.accent)
+                                                            .text_color(p.on_accent)
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .child(format!(
+                                                                "{} × {} px",
+                                                                cw_px.round() as i32,
+                                                                ch_px.round() as i32
+                                                            )),
+                                                    ),
+                                            )
+                                            .when_some(active_captured, |el, cap| {
+                                                let bar_top = (cy_px + ch_px + 10.0)
+                                                    .min((box_h - 42.0).max(8.0));
+                                                let url_send = cap.data_url.clone();
+                                                let url_latex = cap.data_url.clone();
+                                                let url_copy = cap.data_url.clone();
+                                                el.child(
+                                                    div()
+                                                        .id("crop-floating-actions")
+                                                        .absolute()
+                                                        .left(px(cx_px.max(8.0)))
+                                                        .top(px(bar_top))
+                                                        .p(px(4.0))
+                                                        .rounded(px(9.0))
+                                                        .bg(p.card_bg)
+                                                        .border_1()
+                                                        .border_color(p.with_alpha(p.accent, 0.30))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("crop-send-ai")
+                                                                .px(px(10.0))
+                                                                .py(px(6.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(p.accent)
+                                                                .text_color(p.on_accent)
+                                                                .text_size(px(11.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.send_area_capture(
+                                                                            url_send.clone(),
+                                                                            None,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("✨ 发送截图给右侧模型"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("crop-send-latex")
+                                                                .px(px(10.0))
+                                                                .py(px(6.0))
+                                                                .rounded(px(6.0))
+                                                                .text_color(p.ink)
+                                                                .text_size(px(11.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.bg(p.soft_accent))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.send_area_capture(
+                                                                            url_latex.clone(),
+                                                                            Some("请精确识别截图中的所有公式与文字，将数学公式转换为标准 LaTeX 并解释含义。".into()),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("∑ 识别 LaTeX"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("crop-copy-img")
+                                                                .px(px(10.0))
+                                                                .py(px(6.0))
+                                                                .rounded(px(6.0))
+                                                                .text_color(p.ink)
+                                                                .text_size(px(11.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.bg(p.soft_accent))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.copy_area_capture(
+                                                                            url_copy.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("📋 复制截图"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("crop-cancel-btn")
+                                                                .px(px(8.0))
+                                                                .py(px(6.0))
+                                                                .rounded(px(6.0))
+                                                                .text_color(p.muted)
+                                                                .text_size(px(11.5))
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.bg(p.soft_accent))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.captured_crop = None;
+                                                                        this.crop_drag = None;
+                                                                        this.capture_mode = false;
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child("✕"),
+                                                        ),
+                                                )
+                                            })
+                                        })
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            this.context_menu = None;
+                                            let Some(norm) =
+                                                this.handle_page_norm_pos(page_num, ev.position)
+                                            else {
+                                                return;
+                                            };
+                                            if let Some(OpenDocState::Pdf { current_page, .. }) =
+                                                this.active_doc_mut()
+                                            {
+                                                *current_page = page_num;
+                                            }
+                                            if this.capture_mode {
+                                                this.captured_crop = None;
+                                                this.crop_dragging = true;
+                                                this.crop_drag = Some(CropDragState {
+                                                    page_number: page_num,
+                                                    start_norm: norm,
+                                                    current_norm: norm,
+                                                });
+                                            } else {
+                                                this.pdf_drag_selecting = true;
+                                                this.pdf_selection = Some(PdfDragSelection {
+                                                    page_number: page_num,
+                                                    start_norm: norm,
+                                                    current_norm: norm,
+                                                    selection: None,
+                                                });
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            if this.capture_mode {
+                                                return;
+                                            }
+                                            let existing = this
+                                                .pdf_selection
+                                                .as_ref()
+                                                .filter(|s| s.page_number == page_num)
+                                                .and_then(|s| s.selection.as_ref())
+                                                .map(|s| s.text.trim().to_string())
+                                                .filter(|t| !t.is_empty());
+
+                                            let selected_text = if let Some(t) = existing {
+                                                t
+                                            } else if let Some(norm) =
+                                                this.handle_page_norm_pos(page_num, ev.position)
+                                            {
+                                                let probe = NormRect {
+                                                    x: (norm.0 - 0.03).max(0.0),
+                                                    y: (norm.1 - 0.015).max(0.0),
+                                                    w: 0.06,
+                                                    h: 0.03,
+                                                };
+                                                if let Some(OpenDocState::Pdf { handle, .. }) =
+                                                    this.active_doc()
+                                                {
+                                                    handle
+                                                        .select_text_in_rect(page_num, probe)
+                                                        .map(|s| {
+                                                            let txt = s.text.trim().to_string();
+                                                            this.pdf_selection =
+                                                                Some(PdfDragSelection {
+                                                                    page_number: page_num,
+                                                                    start_norm: norm,
+                                                                    current_norm: norm,
+                                                                    selection: Some(s),
+                                                                });
+                                                            txt
+                                                        })
+                                                        .unwrap_or_default()
+                                                } else {
+                                                    String::new()
+                                                }
+                                            } else {
+                                                String::new()
+                                            };
+
+                                            if !selected_text.is_empty() {
+                                                cx.stop_propagation();
+                                                this.context_menu =
+                                                    Some(SelectionContextMenuState {
+                                                        x: f32::from(ev.position.x),
+                                                        y: f32::from(ev.position.y),
+                                                        selected_text,
+                                                        page_or_chapter_label: format!(
+                                                            "P.{page_num}"
+                                                        ),
+                                                    });
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn side_tab_btn(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let p = &self.palette;
+        div()
+            .id(id)
+            .flex_1()
+            .py(px(5.0))
+            .rounded(px(5.0))
+            .bg(if active {
+                p.card_bg
+            } else {
+                gpui::transparent_black().into()
+            })
+            .text_center()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if active { p.ink } else { p.muted })
+            .cursor_pointer()
+            .on_click(on_click)
+            .child(label)
+    }
+
+    fn render_epub_viewer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette.clone();
+        let sidebar_open = self.sidebar_open;
+        let paper = self.settings.epub_paper;
+        let layout_mode = self.settings.epub_layout;
+        let font_size = self.settings.epub_font_size;
+        let line_height = self.settings.epub_line_height;
+        let epub_font = self.settings.epub_font.clone();
+        let epub_selection = self.epub_selection.clone();
+
+        let Some(OpenDocState::Epub {
+            title,
+            author,
+            chapters,
+            toc,
+            current_chapter,
+            ..
+        }) = self.active_doc()
+        else {
+            return div().into_any_element();
+        };
+
+        let book_title = title.clone();
+        let book_author = author.clone();
+        let ch_list = chapters.clone();
+        let toc_items = if toc.is_empty() {
+            ch_list
+                .iter()
+                .enumerate()
+                .map(|(i, c)| EpubTocItem {
+                    id: c.id.clone(),
+                    label: c.title.clone(),
+                    chapter_index: i,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            toc.clone()
+        };
+        let safe_index = (*current_chapter).min(ch_list.len().saturating_sub(1));
+        let progress = if ch_list.is_empty() {
+            100
+        } else {
+            (((safe_index + 1) as f32 / ch_list.len() as f32) * 100.0).round() as i32
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .size_full()
+            .flex()
+            .overflow_hidden()
+            .when(sidebar_open, |el| {
+                el.child(
+                    div()
+                        .w(px(184.0))
+                        .flex_shrink_0()
+                        .h_full()
+                        .bg(p.sidebar_bg)
+                        .border_r_1()
+                        .border_color(p.line)
+                        .p(px(10.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .border_b_1()
+                                .border_color(p.line)
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.ink)
+                                        .truncate()
+                                        .child(book_title.clone()),
+                                )
+                                .when(!book_author.is_empty(), |meta| {
+                                    meta.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(p.muted)
+                                            .truncate()
+                                            .child(book_author.clone()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("epub-toc-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .children(toc_items.into_iter().map(|item| {
+                                    let active = item.chapter_index == safe_index;
+                                    let idx = item.chapter_index;
+                                    div()
+                                        .id(SharedString::from(format!("epub-toc-{idx}")))
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(if active {
+                                            p.soft_accent
+                                        } else {
+                                            gpui::transparent_black().into()
+                                        })
+                                        .border_l_2()
+                                        .border_color(if active {
+                                            p.accent
+                                        } else {
+                                            gpui::transparent_black().into()
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(if active {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active { p.accent } else { p.soft_ink })
+                                        .truncate()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(p.soft_accent))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.jump_to_epub_chapter(idx, cx);
+                                        }))
+                                        .child(item.label)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .p(px(9.0))
+                                .rounded(px(8.0))
+                                .bg(p.with_alpha(p.accent, 0.08))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_between()
+                                        .text_size(px(11.0))
+                                        .text_color(p.ink)
+                                        .child("章节进度")
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(format!("{progress}%")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(4.0))
+                                        .w_full()
+                                        .rounded_full()
+                                        .bg(p.with_alpha(p.accent, 0.16))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative((progress as f32 / 100.0).clamp(0.0, 1.0)))
+                                                .bg(p.accent),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("epub-scroll-stage")
+                    .track_scroll(&self.epub_scroll_handle)
+                    .flex_1()
+                    .min_h_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .p(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(14.0))
+                    .vertical_scrollbar(&self.epub_scroll_handle)
+                    .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                        if ev.modifiers.platform || ev.modifiers.control {
+                            let delta = ev.delta.pixel_delta(px(20.0));
+                            let dy = f32::from(delta.y);
+                            let next = (this.settings.epub_font_size + dy * 0.05)
+                                .round()
+                                .clamp(12.0, 28.0);
+                            if (next - this.settings.epub_font_size).abs() >= 0.5 {
+                                this.settings.epub_font_size = next;
+                                this.apply_settings_change(cx);
+                            }
+                            return;
+                        }
+                        let top_ch = this.epub_scroll_handle.top_item();
+                        if let Some(OpenDocState::Epub {
+                            chapters,
+                            current_chapter,
+                            ..
+                        }) = this.active_doc_mut()
+                        {
+                            let clamped = top_ch.min(chapters.len().saturating_sub(1));
+                            if *current_chapter != clamped {
+                                *current_chapter = clamped;
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .children(ch_list.iter().enumerate().map(|(ch_idx, chapter)| {
+                        let ch_title = if chapter.title.is_empty() {
+                            book_title.clone()
+                        } else {
+                            chapter.title.clone()
+                        };
+                        let total_ch = ch_list.len();
+                        let blocks_len = chapter.blocks.len();
+                        let split_mid = (blocks_len + 1) / 2;
+
+                        let render_block = |b_idx: usize, block: &EpubBlock, cx: &mut Context<Self>| -> AnyElement {
+                            match block {
+                                EpubBlock::Image { render_image, .. } => {
+                                    if let Some(ri) = render_image {
+                                        return div()
+                                            .my(px(8.0))
+                                            .flex()
+                                            .justify_center()
+                                            .child(img(ri.clone()).max_w_full().rounded(px(6.0)))
+                                            .into_any_element();
+                                    }
+                                    return div().into_any_element();
+                                }
+                                EpubBlock::Heading { text, .. }
+                                | EpubBlock::Paragraph { text }
+                                | EpubBlock::Quote { text }
+                                | EpubBlock::ListItem { text } => {
+                                    let (sz, weight, prefix, left_bar) = match block {
+                                        EpubBlock::Heading { level, .. } => {
+                                            let mult = if *level <= 1 { 1.38 } else { 1.18 };
+                                            (font_size * mult, FontWeight::BOLD, "", false)
+                                        }
+                                        EpubBlock::Quote { .. } => {
+                                            (font_size * 0.96, FontWeight::NORMAL, "", true)
+                                        }
+                                        EpubBlock::ListItem { .. } => {
+                                            (font_size, FontWeight::NORMAL, "• ", false)
+                                        }
+                                        _ => (font_size, FontWeight::NORMAL, "", false),
+                                    };
+                                    let display_text = if prefix.is_empty() {
+                                        text.clone()
+                                    } else {
+                                        format!("{prefix}{text}")
+                                    };
+
+                                    let mut styled = gpui::StyledText::new(display_text.clone());
+                                    if let Some(sel) = &epub_selection {
+                                        if sel.chapter_idx == ch_idx && sel.block_idx == b_idx {
+                                            let s = clamp_char_boundary(&display_text, sel.start);
+                                            let e = clamp_char_boundary(&display_text, sel.end);
+                                            if s < e {
+                                                styled = styled.with_highlights(vec![(
+                                                    s..e,
+                                                    HighlightStyle {
+                                                        background_color: Some(
+                                                            p.with_alpha(p.accent, 0.30).into(),
+                                                        ),
+                                                        ..Default::default()
+                                                    },
+                                                )]);
+                                            }
+                                        }
+                                    }
+
+                                    let text_layout = styled.layout().clone();
+                                    let layout_store = self.epub_block_layouts.clone();
+                                    layout_store
+                                        .borrow_mut()
+                                        .insert((ch_idx, b_idx), (text_layout.clone(), display_text.clone()));
+
+                                    let text_for_left = display_text.clone();
+                                    let text_for_right = display_text.clone();
+                                    let ch_label = ch_title.clone();
+
+                                    div()
+                                        .id(SharedString::from(format!("epub-blk-{ch_idx}-{b_idx}")))
+                                        .w_full()
+                                        .mb(px(10.0))
+                                        .when(left_bar, |el| {
+                                            el.pl(px(12.0))
+                                                .border_l_2()
+                                                .border_color(p.accent)
+                                        })
+                                        .text_size(px(sz))
+                                        .font_weight(weight)
+                                        .line_height(relative(line_height))
+                                        .when(epub_font != SYSTEM_FONT_VALUE && !epub_font.is_empty(), |el| {
+                                            el.font_family(SharedString::from(epub_font.clone()))
+                                        })
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                this.context_menu = None;
+                                                let raw_idx = match text_layout.index_for_position(ev.position) {
+                                                    Ok(i) | Err(i) => i,
+                                                };
+                                                let byte_idx = clamp_char_boundary(&text_for_left, raw_idx);
+                                                this.epub_drag_selecting = true;
+                                                this.epub_anchor_byte = Some(byte_idx);
+                                                this.epub_selection = Some(EpubTextSelection {
+                                                    chapter_idx: ch_idx,
+                                                    block_idx: b_idx,
+                                                    start: byte_idx,
+                                                    end: byte_idx,
+                                                    text: String::new(),
+                                                });
+                                                if let Some(OpenDocState::Epub { current_chapter, .. }) =
+                                                    this.active_doc_mut()
+                                                {
+                                                    *current_chapter = ch_idx;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                let selected = this
+                                                    .epub_selection
+                                                    .as_ref()
+                                                    .filter(|s| s.chapter_idx == ch_idx && s.block_idx == b_idx && !s.text.trim().is_empty())
+                                                    .map(|s| s.text.trim().to_string())
+                                                    .unwrap_or_else(|| {
+                                                        // If user right-clicked directly, highlight the hovered sentence/word or block.
+                                                        let (s, e, token) = extract_token_at_pos(
+                                                            &text_for_right,
+                                                            this.epub_block_layouts
+                                                                .borrow()
+                                                                .get(&(ch_idx, b_idx))
+                                                                .and_then(|(l, _)| l.index_for_position(ev.position).ok()),
+                                                        );
+                                                        this.epub_selection = Some(EpubTextSelection {
+                                                            chapter_idx: ch_idx,
+                                                            block_idx: b_idx,
+                                                            start: s,
+                                                            end: e,
+                                                            text: token.clone(),
+                                                        });
+                                                        token
+                                                    });
+
+                                                if !selected.trim().is_empty() {
+                                                    cx.stop_propagation();
+                                                    this.context_menu = Some(SelectionContextMenuState {
+                                                        x: f32::from(ev.position.x),
+                                                        y: f32::from(ev.position.y),
+                                                        selected_text: selected,
+                                                        page_or_chapter_label: ch_label.clone(),
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .child(styled)
+                                        .into_any_element()
+                                }
+                            }
+                        };
+
+                        let sheet_body = if layout_mode == EpubLayoutMode::Dual && blocks_len > 1 {
+                            let left_blocks = chapter.blocks[..split_mid]
+                                .iter()
+                                .enumerate()
+                                .map(|(i, b)| render_block(i, b, cx))
+                                .collect::<Vec<_>>();
+                            let right_blocks = chapter.blocks[split_mid..]
+                                .iter()
+                                .enumerate()
+                                .map(|(i, b)| render_block(split_mid + i, b, cx))
+                                .collect::<Vec<_>>();
+                            div()
+                                .w_full()
+                                .flex()
+                                .gap(px(32.0))
+                                .child(div().flex_1().min_w_0().children(left_blocks))
+                                .child(div().flex_1().min_w_0().children(right_blocks))
+                                .into_any_element()
+                        } else {
+                            let all_blocks = chapter
+                                .blocks
+                                .iter()
+                                .enumerate()
+                                .map(|(i, b)| render_block(i, b, cx))
+                                .collect::<Vec<_>>();
+                            div()
+                                .w_full()
+                                .max_w(px(660.0))
+                                .mx_auto()
+                                .children(all_blocks)
+                                .into_any_element()
+                        };
+
+                        div()
+                            .id(SharedString::from(format!("epub-sheet-{ch_idx}")))
+                            .w_full()
+                            .max_w(px(820.0))
+                            .flex_shrink_0()
+                            .rounded(px(10.0))
+                            .px(px(30.0))
+                            .py(px(24.0))
+                            .bg(paper.bg_color())
+                            .text_color(paper.text_color())
+                            .border_1()
+                            .border_color(paper.border_color())
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .pb(px(10.0))
+                                    .mb(px(16.0))
+                                    .border_b_1()
+                                    .border_color(paper.border_color())
+                                    .text_size(px(11.0))
+                                    .opacity(0.68)
+                                    .child(ch_title.clone())
+                                    .child(format!(
+                                        "第 {} / {} 章 · 字体可在设置中更改",
+                                        ch_idx + 1,
+                                        total_ch
+                                    )),
+                            )
+                            .child(sheet_body)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_ai_workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        let active_provider = self.settings.active_provider;
+        let is_cloud = active_provider.is_cloud();
+        let show_webview = is_cloud && self.settings_tab.is_none();
+        let wry_error = self.wry_manager.borrow().last_error.clone();
+
+        div()
+            .flex_1()
+            .min_w(px(300.0))
+            .h_full()
+            .min_h_0()
+            .bg(p.webview_bg)
+            .flex()
+            .flex_col()
+            // 38px Model Bar
+            .child(
+                div()
+                    .h(px(38.0))
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .bg(p.chrome_bg)
+                    .border_b_1()
+                    .border_color(p.line)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("model-pills-strip")
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .overflow_x_scroll()
+                            .children(ProviderId::ALL.into_iter().map(|provider| {
+                                let active = active_provider == provider;
+                                let dot_color = if provider == ProviderId::Local {
+                                    p.accent
+                                } else {
+                                    rgb(0x22c55e)
+                                };
+                                div()
+                                    .id(SharedString::from(format!("provider-{}", provider.as_str())))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .h(px(26.0))
+                                    .px(px(9.0))
+                                    .rounded(px(7.0))
+                                    .border_1()
+                                    .border_color(if active {
+                                        p.with_alpha(p.accent, 0.28)
+                                    } else {
+                                        gpui::transparent_black().into()
+                                    })
+                                    .bg(if active {
+                                        p.card_bg
+                                    } else {
+                                        gpui::transparent_black().into()
+                                    })
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if active { p.accent } else { p.soft_ink })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.soft_accent).text_color(p.ink))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_provider(provider, cx);
+                                    }))
+                                    .child(div().size(px(5.5)).rounded_full().bg(dot_color))
+                                    .child(provider.label())
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .flex_shrink_0()
+                            .when(!self.cloud_notice.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .max_w(px(190.0))
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
+                                        .bg(p.soft_accent)
+                                        .text_color(p.accent)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .truncate()
+                                        .child(self.cloud_notice.clone()),
+                                )
+                            })
+                            .when(is_cloud, |el| {
+                                el.child(self.wv_mini_btn(
+                                    "wv-login-btn",
+                                    "🔑",
+                                    cx.listener(move |this, _, _, cx| {
+                                        let res = this
+                                            .wry_manager
+                                            .borrow_mut()
+                                            .open_login_window(active_provider, cx);
+                                        if let Err(err) = res {
+                                            this.set_cloud_notice(err, cx);
+                                        }
+                                    }),
+                                ))
+                                .child(self.wv_mini_btn(
+                                    "wv-reload-btn",
+                                    "↻",
+                                    cx.listener(move |this, _, _, cx| {
+                                        let _ = this
+                                            .wry_manager
+                                            .borrow()
+                                            .reload_provider(active_provider);
+                                        this.set_cloud_notice("已刷新页面".into(), cx);
+                                    }),
+                                ))
+                            })
+                            .when(!is_cloud, |el| {
+                                el.child(self.wv_mini_btn(
+                                    "local-settings-btn",
+                                    "⚙",
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_settings(SettingsTab::Ai, window, cx);
+                                    }),
+                                ))
+                                .child(self.wv_mini_btn(
+                                    "local-clear-btn",
+                                    "🗑",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.local_messages.clear();
+                                        cx.notify();
+                                    }),
+                                ))
+                            }),
+                    ),
+            )
+            // Body: Cloud Wry Child WebView OR Local LLM Chat UI
+            .child(if is_cloud {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .size_full()
+                    .relative()
+                    .child(WryWebViewSlot {
+                        manager: self.wry_manager.clone(),
+                        active_provider,
+                        visible: show_webview,
+                    })
+                    .when_some(wry_error, |el, err| {
+                        el.child(
+                            div()
+                                .p(px(24.0))
+                                .text_size(px(12.5))
+                                .text_color(rgb(0xdb5d6b))
+                                .child(err),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                self.render_local_llm_view(cx).into_any_element()
+            })
+    }
+
+    fn wv_mini_btn(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let p = &self.palette;
+        div()
+            .id(id)
+            .size(px(24.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(p.muted)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.soft_accent).text_color(p.ink))
+            .on_click(on_click)
+            .child(icon)
+    }
+
+    fn render_local_llm_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        let model_name = self.settings.local_model.clone();
+        let composer_h = self.composer_height;
+        let busy = self.local_busy;
+        let has_input = !self.composer_input.read(cx).value().trim().is_empty();
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            // Scrollable Messages Area
+            .child(
+                div()
+                    .id("local-chat-scroll")
+                    .track_scroll(&self.local_chat_scroll_handle)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .vertical_scrollbar(&self.local_chat_scroll_handle)
+                    .when(self.local_messages.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .my_auto()
+                                .p(px(18.0))
+                                .rounded(px(12.0))
+                                .bg(p.card_bg)
+                                .border_1()
+                                .border_color(p.with_alpha(p.accent, 0.30))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.ink)
+                                        .child("本地 LLM 交互视图就绪"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(p.soft_ink)
+                                        .text_center()
+                                        .line_height(relative(1.6))
+                                        .child("选中左侧 PDF / EPUB 中的单词或句子右键提问，或使用「⛶ 截图」框选公式图片直接发送。服务地址与模型可在「设置 → AI 凭证与菜单」中配置。"),
+                                ),
+                        )
+                    })
+                    .children(self.local_messages.iter().map(|msg| {
+                        if msg.is_user {
+                            div()
+                                .w_full()
+                                .flex()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .max_w(relative(0.92))
+                                        .px(px(12.0))
+                                        .py(px(9.0))
+                                        .rounded(px(12.0))
+                                        .rounded_br(px(3.0))
+                                        .bg(p.soft_accent)
+                                        .border_1()
+                                        .border_color(p.with_alpha(p.accent, 0.25))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .when_some(msg.command_label.clone(), |el, label| {
+                                            el.child(
+                                                div().flex().child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(p.accent)
+                                                        .text_color(p.on_accent)
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .child(label),
+                                                ),
+                                            )
+                                        })
+                                        .when_some(msg.image_render.clone(), |el, ri| {
+                                            el.child(
+                                                img(ri)
+                                                    .max_w_full()
+                                                    .max_h(px(140.0))
+                                                    .rounded(px(6.0)),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .line_height(relative(1.5))
+                                                .text_color(p.ink)
+                                                .child(msg.content.clone()),
+                                        ),
+                                )
+                                .into_any_element()
+                        } else {
+                            let msg_id = msg.id.clone();
+                            let reply_text = msg.content.clone();
+                            let is_copied = self.copied_msg_id.as_deref() == Some(msg_id.as_str());
+                            div()
+                                .w_full()
+                                .px(px(13.0))
+                                .py(px(11.0))
+                                .rounded(px(12.0))
+                                .rounded_tl(px(4.0))
+                                .bg(p.card_bg)
+                                .border_1()
+                                .border_color(p.line)
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.accent)
+                                                .child(model_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .when_some(msg.tokens_per_sec, |meta, tps| {
+                                                    meta.child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(p.muted)
+                                                            .child(format!("{tps:.1} tok/s")),
+                                                    )
+                                                })
+                                                .when(!reply_text.is_empty(), |meta| {
+                                                    let copy_id = SharedString::from(format!("copy-{msg_id}"));
+                                                    let msg_id_c = msg_id.clone();
+                                                    let reply_c = reply_text.clone();
+                                                    meta.child(
+                                                        div()
+                                                            .id(copy_id)
+                                                            .px(px(7.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(5.0))
+                                                            .border_1()
+                                                            .border_color(p.line)
+                                                            .text_size(px(10.5))
+                                                            .text_color(p.soft_ink)
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(p.soft_accent))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                                    reply_c.clone(),
+                                                                ));
+                                                                this.copied_msg_id = Some(msg_id_c.clone());
+                                                                cx.notify();
+                                                            }))
+                                                            .child(if is_copied { "✓ 已复制" } else { "复制" }),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(if let Some(err) = &msg.error {
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(0xdb5d6b))
+                                        .child(err.clone())
+                                        .into_any_element()
+                                } else {
+                                    let body = if msg.content.is_empty() && msg.streaming {
+                                        "正在思考…".to_string()
+                                    } else if msg.streaming {
+                                        format!("{} ▍", msg.content)
+                                    } else {
+                                        msg.content.clone()
+                                    };
+                                    div()
+                                        .text_size(px(12.5))
+                                        .line_height(relative(1.65))
+                                        .text_color(p.ink)
+                                        .child(body)
+                                        .into_any_element()
+                                })
+                                .into_any_element()
+                        }
+                    })),
+            )
+            // Draggable Horizontal Composer Resizer
+            .child(
+                div()
+                    .id("composer-resizer")
+                    .h(px(8.0))
+                    .w_full()
+                    .flex_shrink_0()
+                    .bg(p.chrome_bg)
+                    .border_t_1()
+                    .border_color(p.line)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeRow)
+                    .hover(|s| s.bg(p.with_alpha(p.accent, 0.16)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                            this.dragging_composer = true;
+                            this.composer_drag_start_y = f32::from(ev.position.y);
+                            this.composer_drag_start_h = this.composer_height;
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(42.0))
+                            .h(px(3.0))
+                            .rounded_full()
+                            .bg(p.with_alpha(p.accent, 0.45)),
+                    ),
+            )
+            // Bottom Composer Input + Send Button
+            .child(
+                div()
+                    .h(px(composer_h))
+                    .flex_shrink_0()
+                    .w_full()
+                    .bg(p.chrome_bg)
+                    .px(px(10.0))
+                    .pt(px(6.0))
+                    .pb(px(10.0))
+                    .flex()
+                    .items_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("local-composer-wrap")
+                            .flex_1()
+                            .h_full()
+                            .min_h_0()
+                            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.shift {
+                                    cx.stop_propagation();
+                                    this.submit_local_composer(window, cx);
+                                } else if ev.keystroke.key == "enter" && ev.keystroke.modifiers.shift {
+                                    cx.stop_propagation();
+                                    this.composer_input.update(cx, |state, cx| {
+                                        state.insert("\n", window, cx);
+                                    });
+                                }
+                            }))
+                            .child(Input::new(&self.composer_input).h_full()),
+                    )
+                    .child(
+                        div()
+                            .id("local-send-btn")
+                            .h(px(34.0))
+                            .px(px(14.0))
+                            .rounded(px(8.0))
+                            .bg(p.accent)
+                            .text_color(p.on_accent)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(busy || !has_input, |el| el.opacity(0.5))
+                            .when(!busy && has_input, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(p.accent_deep))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_local_composer(window, cx);
+                                    }))
+                            })
+                            .child(if busy { "生成中" } else { "发送" }),
+                    ),
+            )
+    }
+
+    fn render_context_menu(
+        &self,
+        menu: &SelectionContextMenuState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = &self.palette;
+        let vp = window.viewport_size();
+        let left = menu.x.min((f32::from(vp.width) - 280.0).max(12.0)).max(12.0);
+        let top = menu.y.min((f32::from(vp.height) - 240.0).max(52.0)).max(52.0);
+        let char_count = menu.selected_text.chars().count();
+
+        div()
+            .id("floating-ctx-menu")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(260.0))
+            .p(px(5.0))
+            .rounded(px(10.0))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.with_alpha(p.accent, 0.30))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .px(px(8.0))
+                    .pt(px(4.0))
+                    .pb(px(5.0))
+                    .mb(px(3.0))
+                    .border_b_1()
+                    .border_color(p.line)
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.accent)
+                    .child("发送选中内容至右侧 AI")
+                    .child(format!("{char_count} 字")),
+            )
+            .children(self.settings.context_commands.iter().map(|cmd| {
+                let cmd_clone = cmd.clone();
+                let label = format!("{} {}", cmd.icon, cmd.label);
+                let shortcut = cmd.shortcut.clone();
+                div()
+                    .id(SharedString::from(format!("ctx-{}", cmd.id)))
+                    .w_full()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.ink)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.accent).text_color(p.on_accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_context_command(&cmd_clone, cx);
+                    }))
+                    .child(label)
+                    .when_some(shortcut, |el, kbd| {
+                        el.child(div().text_size(px(10.0)).opacity(0.72).child(kbd))
+                    })
+            }))
+    }
+
+    fn render_settings_modal(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette.clone();
+        let active_theme_label = if self.settings.use_custom_accent {
+            self.settings.custom_accent_hex.to_uppercase()
+        } else {
+            AURORA_THEMES
+                .iter()
+                .find(|t| t.id == self.settings.theme)
+                .map(|t| t.label.to_string())
+                .unwrap_or_else(|| "极光青".into())
+        };
+
+        div()
+            .id("modal-scrim")
+            .absolute()
+            .inset_0()
+            .p(px(20.0))
+            .bg(rgba_bg(15, 32, 39, 0.42))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_settings(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("settings-modal-card")
+                    .w(px(900.0))
+                    .max_w_full()
+                    .max_h(relative(0.90))
+                    .rounded(px(16.0))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.with_alpha(p.accent, 0.25))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Modal Header
+                    .child(
+                        div()
+                            .px(px(18.0))
+                            .py(px(12.0))
+                            .border_b_1()
+                            .border_color(p.line)
+                            .bg(p.with_alpha(p.accent, 0.05))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(img("aurora.svg").size(px(22.0)).rounded(px(6.0)))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.ink)
+                                            .child("AuroraPDF 偏好设置"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .p(px(3.0))
+                                    .rounded(px(10.0))
+                                    .bg(p.with_alpha(p.accent, 0.09))
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .child(self.modal_tab_btn(
+                                        "tab-appearance",
+                                        "外观与字体",
+                                        tab == SettingsTab::Appearance,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_settings(SettingsTab::Appearance, window, cx);
+                                        }),
+                                    ))
+                                    .child(self.modal_tab_btn(
+                                        "tab-ai",
+                                        "AI 凭证与菜单",
+                                        tab == SettingsTab::Ai,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_settings(SettingsTab::Ai, window, cx);
+                                        }),
+                                    ))
+                                    .child(self.modal_tab_btn(
+                                        "tab-about",
+                                        "软件信息与版权",
+                                        tab == SettingsTab::About,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_settings(SettingsTab::About, window, cx);
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("modal-close-btn")
+                                    .size(px(28.0))
+                                    .rounded(px(8.0))
+                                    .bg(p.with_alpha(p.accent, 0.10))
+                                    .text_color(p.ink)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.soft_accent))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_settings(cx);
+                                    }))
+                                    .child("✕"),
+                            ),
+                    )
+                    // Modal Body
+                    .child(
+                        div()
+                            .id("settings-modal-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(18.0))
+                            .py(px(16.0))
+                            .child(match tab {
+                                SettingsTab::Appearance => {
+                                    self.render_settings_appearance(&active_theme_label, cx)
+                                }
+                                SettingsTab::Ai => self.render_settings_ai(window, cx),
+                                SettingsTab::About => self.render_settings_about(cx),
+                            }),
+                    ),
+            )
+    }
+
+    fn modal_tab_btn(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let p = &self.palette;
+        div()
+            .id(id)
+            .px(px(12.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .bg(if active {
+                p.card_bg
+            } else {
+                gpui::transparent_black().into()
+            })
+            .text_size(px(12.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(if active { p.accent } else { p.soft_ink })
+            .cursor_pointer()
+            .on_click(on_click)
+            .child(label)
+    }
+
+    fn cfg_card(&self) -> gpui::Div {
+        let p = &self.palette;
+        div()
+            .flex_1()
+            .min_w(px(260.0))
+            .p(px(14.0))
+            .rounded(px(12.0))
+            .bg(p.with_alpha(p.accent, 0.045))
+            .border_1()
+            .border_color(p.line)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+    }
+
+    fn render_settings_appearance(
+        &mut self,
+        active_theme_label: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = &self.palette;
+        let ui_font_label = if self.settings.ui_font == SYSTEM_FONT_VALUE {
+            "系统默认".to_string()
+        } else {
+            self.settings.ui_font.clone()
+        };
+        let epub_font = self.settings.epub_font.clone();
+        let epub_font_label = epub_font.clone();
+        let ui_scale_pct = (self.settings.ui_scale * 100.0).round() as i32;
+        let epub_fs = self.settings.epub_font_size;
+        let epub_lh = self.settings.epub_line_height;
+
+        div()
+            .flex()
+            .gap(px(14.0))
+            // Left column: Theme & UI font
+            .child(
+                self.cfg_card()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.accent)
+                                    .child("🎨 主题颜色"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted)
+                                    .child(active_theme_label.to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .children(AURORA_THEMES.iter().map(|theme| {
+                                let selected =
+                                    !self.settings.use_custom_accent && self.settings.theme == theme.id;
+                                let (r, g, b) = parse_hex_rgb(theme.color).unwrap_or((52, 142, 155));
+                                let swatch_color = rgb_u8(r, g, b);
+                                let tid = theme.id;
+                                div()
+                                    .id(SharedString::from(format!("swatch-{}", theme.label)))
+                                    .w(px(40.0))
+                                    .py(px(4.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(if selected {
+                                        p.with_alpha(p.accent, 0.35)
+                                    } else {
+                                        gpui::transparent_black().into()
+                                    })
+                                    .bg(if selected {
+                                        p.soft_accent
+                                    } else {
+                                        gpui::transparent_black().into()
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.theme = tid;
+                                        this.settings.use_custom_accent = false;
+                                        this.apply_settings_change(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(18.0))
+                                            .rounded(px(6.0))
+                                            .bg(swatch_color)
+                                            .border_1()
+                                            .border_color(rgb(0xffffff)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(if selected { p.ink } else { p.muted })
+                                            .font_weight(if selected {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .child(theme.label),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(9.0))
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(p.line)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(p.ink)
+                                    .child("自定义主题主色 (Hex)"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .size(px(20.0))
+                                            .rounded(px(6.0))
+                                            .bg(p.accent)
+                                            .border_1()
+                                            .border_color(p.line),
+                                    )
+                                    .child(div().w(px(96.0)).child(Input::new(&self.custom_hex_input))),
+                            ),
+                    )
+                    // UI Font selector
+                    .child(
+                        div()
+                            .p(px(9.0))
+                            .rounded(px(9.0))
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(p.line)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.ink)
+                                    .child("软件 UI 字体（系统字体）")
+                                    .child(
+                                        div()
+                                            .text_color(p.muted)
+                                            .child(ui_font_label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("ui-font-trigger")
+                                    .h(px(32.0))
+                                    .px(px(9.0))
+                                    .rounded(px(7.0))
+                                    .border_1()
+                                    .border_color(p.with_alpha(p.accent, 0.25))
+                                    .bg(p.with_alpha(p.accent, 0.04))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(12.0))
+                                    .text_color(p.ink)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ui_font_dropdown_open = !this.ui_font_dropdown_open;
+                                        this.epub_font_dropdown_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(ui_font_label)
+                                    .child("▾"),
+                            )
+                            .when(self.ui_font_dropdown_open, |el| {
+                                el.child(
+                                    div()
+                                        .id("ui-font-list")
+                                        .max_h(px(140.0))
+                                        .overflow_y_scroll()
+                                        .rounded(px(7.0))
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .bg(p.card_bg)
+                                        .p(px(4.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(self.font_option_row(
+                                            "ui-font-sys",
+                                            "系统默认",
+                                            self.settings.ui_font == SYSTEM_FONT_VALUE,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.settings.ui_font = SYSTEM_FONT_VALUE.into();
+                                                this.ui_font_dropdown_open = false;
+                                                this.apply_settings_change(cx);
+                                            }),
+                                        ))
+                                        .children(self.system_fonts.iter().take(60).enumerate().map(
+                                            |(idx, fname)| {
+                                                let fn_c = fname.clone();
+                                                let active = self.settings.ui_font == *fname;
+                                                self.font_option_row(
+                                                    SharedString::from(format!("ui-f-{idx}")),
+                                                    fname.clone(),
+                                                    active,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.settings.ui_font = fn_c.clone();
+                                                        this.ui_font_dropdown_open = false;
+                                                        this.apply_settings_change(cx);
+                                                    }),
+                                                )
+                                            },
+                                        )),
+                                )
+                            }),
+                    )
+                    // UI Scale Stepper
+                    .child(self.stepper_box(
+                        "界面缩放",
+                        format!("{ui_scale_pct}%"),
+                        "ui-scale-dec",
+                        "ui-scale-inc",
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.ui_scale = (this.settings.ui_scale - 0.05).max(0.85);
+                            this.apply_settings_change(cx);
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.ui_scale = (this.settings.ui_scale + 0.05).min(1.25);
+                            this.apply_settings_change(cx);
+                        }),
+                    )),
+            )
+            // Right column: EPUB font & typography
+            .child(
+                self.cfg_card()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.accent)
+                                    .child("📖 EPUB 电子书排版与系统字体"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted)
+                                    .child(format!("{}px", epub_fs.round() as i32)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(9.0))
+                            .rounded(px(9.0))
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(p.line)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.ink)
+                                    .child("EPUB 阅读字体（从系统字体选择）"),
+                            )
+                            .child(
+                                div()
+                                    .id("epub-font-trigger")
+                                    .h(px(32.0))
+                                    .px(px(9.0))
+                                    .rounded(px(7.0))
+                                    .border_1()
+                                    .border_color(p.with_alpha(p.accent, 0.25))
+                                    .bg(p.with_alpha(p.accent, 0.04))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(12.0))
+                                    .text_color(p.ink)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.epub_font_dropdown_open = !this.epub_font_dropdown_open;
+                                        this.ui_font_dropdown_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(epub_font_label.clone())
+                                    .child("▾"),
+                            )
+                            .when(self.epub_font_dropdown_open, |el| {
+                                el.child(
+                                    div()
+                                        .id("epub-font-list")
+                                        .max_h(px(140.0))
+                                        .overflow_y_scroll()
+                                        .rounded(px(7.0))
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .bg(p.card_bg)
+                                        .p(px(4.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(self.font_option_row(
+                                            "epub-font-default",
+                                            "默认学术衬线 (Songti SC)",
+                                            self.settings.epub_font == "Songti SC",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.settings.epub_font = "Songti SC".into();
+                                                this.epub_font_dropdown_open = false;
+                                                this.apply_settings_change(cx);
+                                            }),
+                                        ))
+                                        .children(self.system_fonts.iter().take(60).enumerate().map(
+                                            |(idx, fname)| {
+                                                let fn_c = fname.clone();
+                                                let active = self.settings.epub_font == *fname;
+                                                self.font_option_row(
+                                                    SharedString::from(format!("epub-f-{idx}")),
+                                                    fname.clone(),
+                                                    active,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.settings.epub_font = fn_c.clone();
+                                                        this.epub_font_dropdown_open = false;
+                                                        this.apply_settings_change(cx);
+                                                    }),
+                                                )
+                                            },
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(self.stepper_box(
+                        "正文字号",
+                        format!("{} px", epub_fs.round() as i32),
+                        "epub-size-dec",
+                        "epub-size-inc",
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.epub_font_size =
+                                (this.settings.epub_font_size - 1.0).max(13.0);
+                            this.apply_settings_change(cx);
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.epub_font_size =
+                                (this.settings.epub_font_size + 1.0).min(24.0);
+                            this.apply_settings_change(cx);
+                        }),
+                    ))
+                    .child(self.stepper_box(
+                        "行间距",
+                        format!("{epub_lh:.2}"),
+                        "epub-lh-dec",
+                        "epub-lh-inc",
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.epub_line_height =
+                                (this.settings.epub_line_height - 0.05).max(1.45);
+                            this.apply_settings_change(cx);
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.epub_line_height =
+                                (this.settings.epub_line_height + 0.05).min(2.10);
+                            this.apply_settings_change(cx);
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .px(px(11.0))
+                            .py(px(9.0))
+                            .rounded(px(9.0))
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(p.with_alpha(p.accent, 0.28))
+                            .text_size(px(epub_fs.min(18.0)))
+                            .line_height(relative(epub_lh))
+                            .when(epub_font != SYSTEM_FONT_VALUE && !epub_font.is_empty(), |el| {
+                                el.font_family(SharedString::from(epub_font))
+                            })
+                            .text_color(p.ink)
+                            .child("EPUB 实时排版预览：Linearizability guarantees that every read returns the most recent completed write. 极光阅读，静谧专注。"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn font_option_row(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: impl Into<SharedString>,
+        active: bool,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        let p = &self.palette;
+        div()
+            .id(id.into())
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(5.0))
+            .bg(if active {
+                p.soft_accent
+            } else {
+                gpui::transparent_black().into()
+            })
+            .text_size(px(11.5))
+            .text_color(if active { p.accent } else { p.ink })
+            .font_weight(if active {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(p.soft_accent))
+            .on_click(on_click)
+            .child(label.into())
+            .into_any_element()
+    }
+
+    fn stepper_box(
+        &self,
+        title: &'static str,
+        value_label: String,
+        dec_id: &'static str,
+        inc_id: &'static str,
+        on_dec: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+        on_inc: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let p = &self.palette;
+        div()
+            .p(px(9.0))
+            .rounded(px(9.0))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.line)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.ink)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(self.mini_btn(dec_id, "−", false, on_dec))
+                    .child(
+                        div()
+                            .min_w(px(52.0))
+                            .text_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.accent)
+                            .child(value_label),
+                    )
+                    .child(self.mini_btn(inc_id, "+", false, on_inc)),
+            )
+    }
+
+    fn mini_btn(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: impl Into<SharedString>,
+        muted: bool,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        let p = &self.palette;
+        div()
+            .id(id.into())
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(p.line)
+            .bg(if muted {
+                gpui::transparent_black().into()
+            } else {
+                p.soft_accent
+            })
+            .text_size(px(10.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(if muted { p.muted } else { p.accent })
+            .cursor_pointer()
+            .hover(|s| s.bg(p.with_alpha(p.accent, 0.22)))
+            .on_click(on_click)
+            .child(label.into())
+            .into_any_element()
+    }
+
+    fn render_settings_ai(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let local_kind = self.settings.local_kind;
+        let ping_res = self.ping_result.clone();
+        let model_label = self.settings.local_model.clone();
+
+        div()
+            .flex()
+            .gap(px(14.0))
+            // Left Column: Cloud Credentials & Local LLM
+            .child(
+                self.cfg_card()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.accent)
+                                    .child("🔐 云端 LLM 登录凭证"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted)
+                                    .child("独立 Profile 持久化"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(7.0))
+                            .children(self.sessions.iter().map(|item| {
+                                let pid = item.id;
+                                let has_data = item.has_session_data;
+                                let label = item.label.clone();
+                                div()
+                                    .w(px(195.0))
+                                    .px(px(9.0))
+                                    .py(px(7.0))
+                                    .rounded(px(9.0))
+                                    .bg(p.card_bg)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.ink)
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(if has_data {
+                                                        rgb(0x22c55e)
+                                                    } else {
+                                                        rgb(0xf59e0b)
+                                                    }),
+                                            )
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(4.0))
+                                            .child(self.mini_btn(
+                                                SharedString::from(format!("login-{}", item.id_str)),
+                                                "登录",
+                                                false,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let _ = this
+                                                        .wry_manager
+                                                        .borrow_mut()
+                                                        .open_login_window(pid, cx);
+                                                    this.sessions =
+                                                        this.wry_manager.borrow().get_sessions();
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(self.mini_btn(
+                                                SharedString::from(format!("clear-{}", item.id_str)),
+                                                "清除",
+                                                true,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let _ = this
+                                                        .wry_manager
+                                                        .borrow_mut()
+                                                        .clear_session(pid);
+                                                    this.sessions =
+                                                        this.wry_manager.borrow().get_sessions();
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .mt(px(6.0))
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.accent)
+                                    .child("🦙 本地 LLM 服务 (Ollama / llama.cpp)"),
+                            )
+                            .child(self.mini_btn(
+                                "test-local-btn",
+                                "测试连接",
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.test_local_connection_ui(window, cx);
+                                }),
+                            )),
+                    )
+                    // Kind Switch
+                    .child(
+                        div()
+                            .p(px(3.0))
+                            .rounded(px(8.0))
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(p.line)
+                            .flex()
+                            .gap(px(4.0))
+                            .child(self.kind_btn(
+                                "kind-ollama",
+                                "Ollama",
+                                local_kind == LocalEndpointKind::Ollama,
+                                cx.listener(|this, _, window, cx| {
+                                    this.settings.local_kind = LocalEndpointKind::Ollama;
+                                    if this.settings.local_base_url == "http://127.0.0.1:8080/v1" {
+                                        this.settings.local_base_url =
+                                            "http://127.0.0.1:11434".into();
+                                        this.local_base_url_input.update(cx, |s, cx| {
+                                            s.set_value(
+                                                this.settings.local_base_url.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                    this.apply_settings_change(cx);
+                                    this.refresh_local_models(cx);
+                                }),
+                            ))
+                            .child(self.kind_btn(
+                                "kind-llamacpp",
+                                "llama.cpp (OpenAI 兼容)",
+                                local_kind == LocalEndpointKind::Llamacpp,
+                                cx.listener(|this, _, window, cx| {
+                                    this.settings.local_kind = LocalEndpointKind::Llamacpp;
+                                    if this.settings.local_base_url == "http://127.0.0.1:11434" {
+                                        this.settings.local_base_url =
+                                            "http://127.0.0.1:8080/v1".into();
+                                        this.local_base_url_input.update(cx, |s, cx| {
+                                            s.set_value(
+                                                this.settings.local_base_url.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                    this.apply_settings_change(cx);
+                                    this.refresh_local_models(cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.soft_ink)
+                            .child("服务地址"),
+                    )
+                    .child(Input::new(&self.local_base_url_input))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.soft_ink)
+                                    .child("模型列表"),
+                            )
+                            .child(self.mini_btn(
+                                "refresh-models-btn",
+                                if self.loading_models {
+                                    "刷新中…"
+                                } else {
+                                    "↻ 刷新模型"
+                                },
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.refresh_local_models(cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("local-model-trigger")
+                            .h(px(32.0))
+                            .px(px(9.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(p.with_alpha(p.accent, 0.25))
+                            .bg(p.card_bg)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(12.0))
+                            .text_color(p.ink)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.local_model_dropdown_open = !this.local_model_dropdown_open;
+                                cx.notify();
+                            }))
+                            .child(model_label)
+                            .child("▾"),
+                    )
+                    .when(self.local_model_dropdown_open, |el| {
+                        let mut models = self.detected_models.clone();
+                        if !models.contains(&self.settings.local_model)
+                            && !self.settings.local_model.trim().is_empty()
+                        {
+                            models.insert(0, self.settings.local_model.clone());
+                        }
+                        el.child(
+                            div()
+                                .id("local-model-list")
+                                .max_h(px(110.0))
+                                .overflow_y_scroll()
+                                .rounded(px(7.0))
+                                .border_1()
+                                .border_color(p.line)
+                                .bg(p.card_bg)
+                                .p(px(4.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .children(models.into_iter().enumerate().map(|(idx, m)| {
+                                    let active = m == self.settings.local_model;
+                                    let m_c = m.clone();
+                                    self.font_option_row(
+                                        SharedString::from(format!("lm-{idx}")),
+                                        m,
+                                        active,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.settings.local_model = m_c.clone();
+                                            this.local_model_input.update(cx, |s, cx| {
+                                                s.set_value(m_c.clone(), window, cx);
+                                            });
+                                            this.local_model_dropdown_open = false;
+                                            this.apply_settings_change(cx);
+                                        }),
+                                    )
+                                })),
+                        )
+                    })
+                    .child(Input::new(&self.local_model_input))
+                    .when(!ping_res.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent)
+                                .child(ping_res),
+                        )
+                    }),
+            )
+            // Right Column: Custom Right-Click Context Commands
+            .child(
+                self.cfg_card()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.accent)
+                                    .child("🖱️ 自定义划词右键菜单"),
+                            )
+                            .child(self.mini_btn(
+                                "restore-cmds-btn",
+                                "恢复默认",
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.settings.context_commands = default_context_commands();
+                                    this.sync_command_template_inputs(window, cx);
+                                    this.apply_settings_change(cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("cmd-editor-scroll")
+                            .max_h(px(240.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .children(self.settings.context_commands.iter().map(|cmd| {
+                                let cmd_id = cmd.id.clone();
+                                let header_label = format!("{} {}", cmd.icon, cmd.label);
+                                let is_def = cmd.is_default;
+                                let tpl_input = self.cmd_template_inputs.get(&cmd_id).cloned();
+
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(px(9.0))
+                                    .bg(p.card_bg)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(p.ink)
+                                                    .child(header_label),
+                                            )
+                                            .when(!is_def, |el| {
+                                                let del_id = cmd_id.clone();
+                                                el.child(self.mini_btn(
+                                                    SharedString::from(format!("del-cmd-{del_id}")),
+                                                    "删除",
+                                                    true,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.settings
+                                                            .context_commands
+                                                            .retain(|c| c.id != del_id);
+                                                        this.sync_command_template_inputs(window, cx);
+                                                        this.apply_settings_change(cx);
+                                                    }),
+                                                ))
+                                            }),
+                                    )
+                                    .when_some(tpl_input, |el, input_ent| {
+                                        el.child(div().h(px(46.0)).child(Input::new(&input_ent).h_full()))
+                                    })
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(Input::new(&self.new_cmd_label_input))
+                            .child(Input::new(&self.new_cmd_template_input))
+                            .child(
+                                div()
+                                    .id("add-cmd-btn")
+                                    .py(px(7.0))
+                                    .px(px(12.0))
+                                    .rounded(px(8.0))
+                                    .bg(p.accent)
+                                    .text_color(p.on_accent)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.accent_deep))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_context_command(window, cx);
+                                    }))
+                                    .child("+ 添加右键菜单指令"),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn kind_btn(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let p = &self.palette;
+        div()
+            .id(id)
+            .flex_1()
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(if active {
+                p.accent
+            } else {
+                gpui::transparent_black().into()
+            })
+            .text_center()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(if active { p.on_accent } else { p.muted })
+            .cursor_pointer()
+            .on_click(on_click)
+            .child(label)
+    }
+
+    fn render_settings_about(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        div()
+            .flex()
+            .gap(px(14.0))
+            .child(
+                self.cfg_card()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.accent)
+                                    .child("ℹ 软件信息与版权声明"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted)
+                                    .child(format!("v{}", AUTHOR_INFO.version)),
+                            ),
+                    )
+                    .child(self.info_row("作者", AUTHOR_INFO.author, None, cx))
+                    .child(self.info_row(
+                        "联系方式",
+                        AUTHOR_INFO.contact,
+                        Some(format!("mailto:{}", AUTHOR_INFO.contact)),
+                        cx,
+                    ))
+                    .child(self.info_row(
+                        "个人主页",
+                        AUTHOR_INFO.homepage,
+                        Some(AUTHOR_INFO.homepage.to_string()),
+                        cx,
+                    ))
+                    .child(self.info_row(
+                        "版权声明",
+                        format!("{} · {}", AUTHOR_INFO.copyright, AUTHOR_INFO.license_name),
+                        None,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(9.0))
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(p.line)
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.ink)
+                                    .child("使用许可说明："),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(relative(1.6))
+                                    .text_color(p.soft_ink)
+                                    .child(AUTHOR_INFO.license_summary),
+                            ),
+                    ),
+            )
+            .child(
+                self.cfg_card()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.accent)
+                                    .child("☕ 支持作者"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted)
+                                    .child("Aurora 系列独立软件"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .line_height(relative(1.6))
+                            .text_color(p.soft_ink)
+                            .child("创作不易，如果您觉得 AuroraPDF 对您的工作与学习有所帮助，欢迎考虑打赏支持作者继续完善 Aurora 系列工具。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.0))
+                            .child(self.qr_card("support/IMG_2816.JPG", "微信支持"))
+                            .child(self.qr_card("support/IMG_2817.JPG", "支付宝支持")),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn info_row(
+        &self,
+        key: &'static str,
+        val: impl Into<SharedString>,
+        url: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = &self.palette;
+        let val_str: SharedString = val.into();
+        div()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.line)
+            .flex()
+            .justify_between()
+            .gap(px(10.0))
+            .text_size(px(12.0))
+            .child(div().text_color(p.muted).child(key))
+            .child(if let Some(target) = url {
+                div()
+                    .id(SharedString::from(format!("link-{key}")))
+                    .text_color(p.accent)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, _| {
+                        let _ = open::that(&target);
+                    }))
+                    .child(val_str)
+                    .into_any_element()
+            } else {
+                div()
+                    .text_color(p.ink)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(val_str)
+                    .into_any_element()
+            })
+    }
+
+    fn qr_card(&self, asset_path: &'static str, caption: &'static str) -> impl IntoElement {
+        let p = &self.palette;
+        div()
+            .flex_1()
+            .p(px(10.0))
+            .rounded(px(10.0))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.line)
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.0))
+            .child(img(asset_path).size(px(160.0)).rounded(px(8.0)))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.soft_ink)
+                    .child(caption),
+            )
+    }
+}
+
+impl Render for AuroraApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette.clone();
+        let active_doc_kind = self.active_doc().map(|d| d.is_pdf());
+        let entity_for_split = cx.entity().clone();
+        let ctx_menu = self.context_menu.clone();
+        let settings_tab = self.settings_tab;
+        let ui_font = self.settings.ui_font.clone();
+
+        let left_stage: AnyElement = match active_doc_kind {
+            Some(true) => self.render_pdf_viewer(window, cx),
+            Some(false) => self.render_epub_viewer(cx),
+            None => self.render_empty_reader_stage(cx).into_any_element(),
+        };
+
+        let ai_workspace = self.render_ai_workspace(cx);
+
+        div()
+            .id("aurora-app-root")
+            .key_context(CONTEXT_NAME)
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(p.canvas_bg)
+            .text_color(p.ink)
+            .when(ui_font != SYSTEM_FONT_VALUE && !ui_font.is_empty(), |el| {
+                el.font_family(SharedString::from(ui_font))
+            })
+            .on_action(cx.listener(|this, _: &OpenDocumentAction, window, cx| {
+                this.open_file_dialog(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSearchAction, window, cx| {
+                if this.active_doc().map(|d| d.is_pdf()).unwrap_or(false) {
+                    this.search_open = !this.search_open;
+                    if this.search_open {
+                        this.search_input.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCaptureAction, _, cx| {
+                if this.active_doc().map(|d| d.is_pdf()).unwrap_or(false) {
+                    this.capture_mode = !this.capture_mode;
+                    this.pdf_selection = None;
+                    this.crop_drag = None;
+                    this.captured_crop = None;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EscapeAction, _, cx| {
+                this.context_menu = None;
+                this.capture_mode = false;
+                this.crop_drag = None;
+                this.captured_crop = None;
+                this.close_settings(cx);
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.update_drag_move(ev.position, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_pdf_or_crop_drag(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.context_menu.is_some() {
+                        this.context_menu = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            // Top 44px Unified Chrome
+            .child(self.render_top_chrome(window, cx))
+            // Main Split Workspace
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .flex()
+                    .overflow_hidden()
+                    .child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                entity_for_split.update(cx, |this, _| {
+                                    this.split_container_bounds = bounds;
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(
+                        div()
+                            .w(relative(self.split_ratio))
+                            .min_w(px(320.0))
+                            .h_full()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(left_stage),
+                    )
+                    // 5px Vertical Split Resizer
+                    .child(
+                        div()
+                            .id("split-resizer")
+                            .w(px(5.0))
+                            .flex_shrink_0()
+                            .h_full()
+                            .bg(p.line)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::ResizeColumn)
+                            .hover(|s| s.bg(p.with_alpha(p.accent, 0.35)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    this.dragging_split = true;
+                                }),
+                            )
+                            .child(div().w(px(2.0)).h(px(36.0)).rounded_full().bg(p.accent)),
+                    )
+                    .child(ai_workspace),
+            )
+            // Floating Customizable Right-Click Context Menu
+            .when_some(ctx_menu, |el, menu| {
+                el.child(self.render_context_menu(&menu, window, cx))
+            })
+            // Settings Modal
+            .when_some(settings_tab, |el, tab| {
+                el.child(self.render_settings_modal(tab, window, cx))
+            })
+    }
+}
+
+fn flatten_outline(nodes: &[PdfOutlineNode], depth: usize) -> Vec<(usize, String, Option<usize>)> {
+    let mut out = Vec::new();
+    for node in nodes {
+        out.push((depth, node.title.clone(), node.page_number));
+        if !node.children.is_empty() {
+            out.extend(flatten_outline(&node.children, depth + 1));
+        }
+    }
+    out
+}
+
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn extract_token_at_pos(s: &str, byte_idx: Option<usize>) -> (usize, usize, String) {
+    if s.is_empty() {
+        return (0, 0, String::new());
+    }
+    let Some(raw_pos) = byte_idx else {
+        return (0, s.len(), s.trim().to_string());
+    };
+    let pos = clamp_char_boundary(s, raw_pos);
+    let is_sep = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | '.' | ';' | ':' | '!' | '?' | '，' | '。' | '；' | '：' | '！' | '？' | '(' | ')' | '（' | '）' | '"' | '\'' | '「' | '」'
+            )
+    };
+
+    let mut start = pos;
+    for (idx, ch) in s[..pos].char_indices().rev() {
+        if is_sep(ch) {
+            break;
+        }
+        start = idx;
+    }
+    let mut end = pos;
+    for (rel, ch) in s[pos..].char_indices() {
+        if is_sep(ch) {
+            break;
+        }
+        end = pos + rel + ch.len_utf8();
+    }
+    if start < end {
+        (start, end, s[start..end].to_string())
+    } else {
+        (0, s.len(), s.trim().to_string())
+    }
+}
+
+fn rgba_bg(r: u8, g: u8, b: u8, a: f32) -> gpui::Rgba {
+    gpui::Rgba {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a,
+    }
+}
+
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}

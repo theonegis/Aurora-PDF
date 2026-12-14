@@ -1,0 +1,7 @@
+.DS_Store
+node_modules/
+/dist/
+/src-tauri/target/
+
+# Local Cargo source override pointing at /tmp/aurora_cargo_vendor.
+/src-tauri/.cargo/config.toml
