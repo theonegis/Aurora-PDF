@@ -216,6 +216,8 @@ pub struct AppSettings {
     pub epub_paper: EpubPaperTheme,
     pub epub_layout: EpubLayoutMode,
     pub active_provider: ProviderId,
+    #[serde(default)]
+    pub hide_ai_panel: bool,
     pub context_commands: Vec<ContextCommand>,
     pub local_kind: LocalEndpointKind,
     pub local_base_url: String,
@@ -296,6 +298,7 @@ impl Default for AppSettings {
             epub_paper: EpubPaperTheme::Cyan,
             epub_layout: EpubLayoutMode::Flow,
             active_provider: ProviderId::Deepseek,
+            hide_ai_panel: false,
             context_commands: default_context_commands(),
             local_kind: LocalEndpointKind::Ollama,
             local_base_url: "http://127.0.0.1:11434".into(),
@@ -533,8 +536,14 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.theme = ThemeId::Purple;
         settings.epub_font_size = 19.0;
+        settings.hide_ai_panel = true;
         let json = serde_json::to_string(&settings).unwrap();
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, settings);
+
+        let mut previous_settings = serde_json::to_value(&settings).unwrap();
+        previous_settings.as_object_mut().unwrap().remove("hideAiPanel");
+        let back: AppSettings = serde_json::from_value(previous_settings).unwrap();
+        assert!(!back.hide_ai_panel);
     }
 }

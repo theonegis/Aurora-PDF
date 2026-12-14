@@ -1,3 +1,8 @@
+#[path = "annotation_view.rs"]
+mod annotation_view;
+
+use annotation_view::{AnnotationMenu, CloseTarget, NoteEditor};
+use crate::annotations::{AnnotationAnchor, AnnotationBook};
 use crate::assets::decode_data_url_to_render_image;
 use crate::config::{
     default_context_commands, format_prompt_template, load_settings, parse_hex_rgb, rgb_u8,
@@ -38,8 +43,11 @@ actions!(
     aurora_app,
     [
         OpenDocumentAction,
+        CloseDocumentAction,
         ToggleSearchAction,
         ToggleCaptureAction,
+        SaveAnnotationsAction,
+        QuitAction,
         EscapeAction
     ]
 );
@@ -73,6 +81,10 @@ pub fn init_keybindings(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-o", OpenDocumentAction, Some(CONTEXT_NAME)),
         #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-w", CloseDocumentAction, Some(CONTEXT_NAME)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-w", CloseDocumentAction, Some(CONTEXT_NAME)),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-f", ToggleSearchAction, Some(CONTEXT_NAME)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-f", ToggleSearchAction, Some(CONTEXT_NAME)),
@@ -80,6 +92,14 @@ pub fn init_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-shift-a", ToggleCaptureAction, Some(CONTEXT_NAME)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-a", ToggleCaptureAction, Some(CONTEXT_NAME)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-s", SaveAnnotationsAction, Some(CONTEXT_NAME)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-s", SaveAnnotationsAction, Some(CONTEXT_NAME)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-q", QuitAction, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-q", QuitAction, None),
         KeyBinding::new("escape", EscapeAction, Some(CONTEXT_NAME)),
     ]);
 }
@@ -186,7 +206,7 @@ enum OpenDocState {
     Pdf {
         id: String,
         file_name: String,
-        path: String,
+        annotations: AnnotationBook,
         title: String,
         handle: PdfDocumentHandle,
         current_page: usize,
@@ -196,7 +216,7 @@ enum OpenDocState {
     Epub {
         id: String,
         file_name: String,
-        path: String,
+        annotations: AnnotationBook,
         title: String,
         author: String,
         chapters: Vec<EpubChapter>,
@@ -234,6 +254,18 @@ impl OpenDocState {
     fn is_pdf(&self) -> bool {
         matches!(self, OpenDocState::Pdf { .. })
     }
+
+    fn annotations(&self) -> &AnnotationBook {
+        match self {
+            Self::Pdf { annotations, .. } | Self::Epub { annotations, .. } => annotations,
+        }
+    }
+
+    fn annotations_mut(&mut self) -> &mut AnnotationBook {
+        match self {
+            Self::Pdf { annotations, .. } | Self::Epub { annotations, .. } => annotations,
+        }
+    }
 }
 
 pub struct AuroraApp {
@@ -249,6 +281,12 @@ pub struct AuroraApp {
     search_query: String,
     split_ratio: f32,
     settings_tab: Option<SettingsTab>,
+    annotation_list_open: bool,
+    annotation_menu: Option<(AnnotationMenu, Pixels)>,
+    note_editor: Option<NoteEditor>,
+    annotation_close: Option<CloseTarget>,
+    annotation_message: Option<String>,
+    note_input: Entity<InputState>,
 
     // Drag states
     dragging_split: bool,
@@ -329,6 +367,12 @@ impl AuroraApp {
         fonts.dedup();
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索 PDF 关键词…"));
+        let note_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .rows(5)
+                .placeholder("写下你的批注…")
+        });
         let composer_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .multi_line(true)
@@ -419,6 +463,12 @@ impl AuroraApp {
             search_query: String::new(),
             split_ratio: 0.56,
             settings_tab: None,
+            annotation_list_open: false,
+            annotation_menu: None,
+            note_editor: None,
+            annotation_close: None,
+            annotation_message: None,
+            note_input,
             dragging_split: false,
             split_container_bounds: Bounds::default(),
             dragging_composer: false,
@@ -536,6 +586,9 @@ impl AuroraApp {
     }
 
     fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.annotation_overlay_open() {
+            return;
+        }
         let dialog = rfd::AsyncFileDialog::new()
             .add_filter("PDF & EPUB 电子书", &["pdf", "epub"])
             .set_parent(window);
@@ -558,15 +611,16 @@ impl AuroraApp {
                     match loaded {
                         LoadedDocument::Pdf {
                             file_name,
-                            path,
+                            fingerprint,
                             title,
                             bytes,
+                            ..
                         } => {
                             let handle = PdfDocumentHandle::from_bytes(bytes)?;
                             Ok(OpenDocState::Pdf {
-                                id: format!("doc-{}", now_millis()),
+                                annotations: AnnotationBook::open(&fingerprint),
+                                id: fingerprint,
                                 file_name,
-                                path,
                                 title,
                                 handle,
                                 current_page: 1,
@@ -576,15 +630,16 @@ impl AuroraApp {
                         }
                         LoadedDocument::Epub {
                             file_name,
-                            path,
+                            fingerprint,
                             title,
                             author,
                             chapters,
                             toc,
+                            ..
                         } => Ok(OpenDocState::Epub {
-                            id: format!("doc-{}", now_millis()),
+                            annotations: AnnotationBook::open(&fingerprint),
+                            id: fingerprint,
                             file_name,
-                            path,
                             title,
                             author,
                             chapters,
@@ -600,8 +655,16 @@ impl AuroraApp {
                 match load_result {
                     Ok(doc) => {
                         let id = doc.id().to_string();
-                        this.docs.push(doc);
+                        if !this.docs.iter().any(|open| open.id() == id) {
+                            this.docs.push(doc);
+                        }
+                        if this.annotation_overlay_open() {
+                            cx.notify();
+                            return;
+                        }
                         this.active_doc_id = id;
+                        this.annotation_list_open = false;
+                        this.annotation_message = None;
                         this.capture_mode = false;
                         this.pdf_selection = None;
                         this.crop_drag = None;
@@ -643,6 +706,9 @@ impl AuroraApp {
         self.captured_crop = None;
         self.epub_selection = None;
         self.context_menu = None;
+        self.annotation_menu = None;
+        self.annotation_list_open = false;
+        self.annotation_message = None;
         cx.notify();
     }
 
@@ -699,6 +765,20 @@ impl AuroraApp {
         self.apply_settings_change(cx);
     }
 
+    fn set_ai_panel_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.settings.hide_ai_panel == hidden {
+            return;
+        }
+        self.settings.hide_ai_panel = hidden;
+        if hidden {
+            self.dragging_split = false;
+            self.dragging_composer = false;
+            self.wry_manager.borrow_mut().hide_all();
+        }
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
     fn open_settings(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
         self.wry_manager.borrow_mut().hide_all();
         self.settings_tab = Some(tab);
@@ -742,6 +822,7 @@ impl AuroraApp {
         image_data_url: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.set_ai_panel_hidden(false, cx);
         let provider = self.settings.active_provider;
         if provider == ProviderId::Local {
             self.send_to_local_model(prompt_text, command_label, image_data_url, cx);
@@ -1265,6 +1346,7 @@ impl AuroraApp {
                                 let is_active = doc_id == active_doc_id;
                                 let ext = doc.kind_badge();
                                 let fname = doc.file_name().to_string();
+                                let unsaved = doc.annotations().is_dirty();
 
                                 div()
                                     .id(SharedString::from(format!("tab-{doc_id}")))
@@ -1272,7 +1354,7 @@ impl AuroraApp {
                                     .items_center()
                                     .gap(px(6.0))
                                     .h(px(28.0))
-                                    .max_w(px(190.0))
+                                    .max_w(px(156.0))
                                     .px(px(9.0))
                                     .rounded(px(8.0))
                                     .border_1()
@@ -1296,10 +1378,13 @@ impl AuroraApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.active_doc_id = doc_id.clone();
                                         this.capture_mode = false;
+                                        this.annotation_message = None;
+                                        this.annotation_menu = None;
                                         this.pdf_selection = None;
                                         this.crop_drag = None;
                                         this.captured_crop = None;
                                         this.epub_selection = None;
+                                        this.context_menu = None;
                                         cx.notify();
                                     }))
                                     .child(
@@ -1316,20 +1401,25 @@ impl AuroraApp {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .truncate()
                                             .text_size(px(11.5))
                                             .child(fname),
                                     )
+                                    .when(unsaved, |el| {
+                                        el.child(div().size(px(5.0)).flex_shrink_0().rounded_full().bg(p.accent))
+                                    })
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("close-{doc_id_close}")))
+                                            .flex_shrink_0()
                                             .px(px(2.0))
                                             .text_size(px(11.0))
                                             .text_color(p.muted)
                                             .hover(|this| this.text_color(p.ink))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.close_doc_tab(&doc_id_close, cx);
+                                                this.request_close_tab(&doc_id_close, cx);
                                             }))
                                             .child("✕"),
                                     )
@@ -1583,6 +1673,9 @@ impl AuroraApp {
                     .items_center()
                     .gap(px(6.0))
                     .flex_shrink_0()
+                    .when(active_doc.is_some(), |el| {
+                        el.child(self.render_annotation_toolbar(cx))
+                    })
                     .when(
                         self.search_open && active_doc.map(|d| d.is_pdf()).unwrap_or(false),
                         |el| {
@@ -1607,6 +1700,13 @@ impl AuroraApp {
                             }),
                         ))
                     })
+                    .child(self.icon_pill_btn(
+                        "toggle-ai-panel",
+                        if self.settings.hide_ai_panel { "显示 AI" } else { "隐藏 AI" },
+                        cx.listener(|this, _, _, cx| {
+                            this.set_ai_panel_hidden(!this.settings.hide_ai_panel, cx);
+                        }),
+                    ))
                     .child(self.icon_pill_btn(
                         "open-settings-btn",
                         "⚙ 设置",
@@ -1824,6 +1924,14 @@ impl AuroraApp {
         let pdf_sel = self.pdf_selection.clone();
         let crop_drag = self.crop_drag.clone();
         let captured_crop = self.captured_crop.clone();
+        let mut page_annotations = HashMap::<usize, Vec<_>>::new();
+        if let Some(doc) = self.active_doc() {
+            for annotation in &doc.annotations().items {
+                if let AnnotationAnchor::Pdf { page, rects } = &annotation.anchor {
+                    page_annotations.entry(*page).or_default().push((&annotation.kind, rects));
+                }
+            }
+        }
 
         div()
             .flex_1()
@@ -2157,6 +2265,11 @@ impl AuroraApp {
                                                 .rounded(px(6.0)),
                                         )
                                     })
+                                    .when_some(page_annotations.get(&page_num), |el, annotations| {
+                                        el.children(annotations.iter().flat_map(|(kind, rects)| {
+                                            rects.iter().map(move |&rect| kind.pdf_mark(rect, box_w, box_h))
+                                        }))
+                                    })
                                     // Text selection highlight rectangles
                                     .when_some(active_sel.clone(), |box_el, sel| {
                                         box_el.children(sel.line_rects.into_iter().map(|r| {
@@ -2408,6 +2521,7 @@ impl AuroraApp {
 
                                             if !selected_text.is_empty() {
                                                 cx.stop_propagation();
+                                                this.annotation_menu = None;
                                                 this.context_menu =
                                                     Some(SelectionContextMenuState {
                                                         x: f32::from(ev.position.x),
@@ -2470,6 +2584,7 @@ impl AuroraApp {
             chapters,
             toc,
             current_chapter,
+            annotations,
             ..
         }) = self.active_doc()
         else {
@@ -2479,6 +2594,13 @@ impl AuroraApp {
         let book_title = title.clone();
         let book_author = author.clone();
         let ch_list = chapters.clone();
+        let mut block_annotations = HashMap::<(usize, usize), Vec<_>>::new();
+        for annotation in &annotations.items {
+            if let AnnotationAnchor::Epub { chapter, block, start, end } = annotation.anchor {
+                block_annotations.entry((chapter, block)).or_default()
+                    .push((start..end, annotation.kind.text_style()));
+            }
+        }
         let toc_items = if toc.is_empty() {
             ch_list
                 .iter()
@@ -2715,24 +2837,17 @@ impl AuroraApp {
                                         format!("{prefix}{text}")
                                     };
 
-                                    let mut styled = gpui::StyledText::new(display_text.clone());
-                                    if let Some(sel) = &epub_selection {
-                                        if sel.chapter_idx == ch_idx && sel.block_idx == b_idx {
-                                            let s = clamp_char_boundary(&display_text, sel.start);
-                                            let e = clamp_char_boundary(&display_text, sel.end);
-                                            if s < e {
-                                                styled = styled.with_highlights(vec![(
-                                                    s..e,
-                                                    HighlightStyle {
-                                                        background_color: Some(
-                                                            p.with_alpha(p.accent, 0.30).into(),
-                                                        ),
-                                                        ..Default::default()
-                                                    },
-                                                )]);
-                                            }
-                                        }
-                                    }
+                                    let selection = epub_selection.as_ref()
+                                        .filter(|sel| sel.chapter_idx == ch_idx && sel.block_idx == b_idx)
+                                        .map(|sel| (sel.start..sel.end, HighlightStyle {
+                                            background_color: Some(p.with_alpha(p.accent, 0.30).into()),
+                                            ..Default::default()
+                                        }));
+                                    let styles = block_annotations.get(&(ch_idx, b_idx)).into_iter()
+                                        .flatten().cloned().chain(selection);
+                                    let highlights = annotation_view::text_runs(&display_text, styles);
+                                    let styled = gpui::StyledText::new(display_text.clone())
+                                        .with_highlights(highlights);
 
                                     let text_layout = styled.layout().clone();
                                     let layout_store = self.epub_block_layouts.clone();
@@ -2814,6 +2929,7 @@ impl AuroraApp {
 
                                                 if !selected.trim().is_empty() {
                                                     cx.stop_propagation();
+                                                    this.annotation_menu = None;
                                                     this.context_menu = Some(SelectionContextMenuState {
                                                         x: f32::from(ev.position.x),
                                                         y: f32::from(ev.position.y),
@@ -2904,7 +3020,10 @@ impl AuroraApp {
         let p = &self.palette;
         let active_provider = self.settings.active_provider;
         let is_cloud = active_provider.is_cloud();
-        let show_webview = is_cloud && self.settings_tab.is_none();
+        let show_webview = is_cloud
+            && self.settings_tab.is_none()
+            && self.annotation_menu.is_none()
+            && !self.annotation_overlay_open();
         let wry_error = self.wry_manager.borrow().last_error.clone();
 
         div()
@@ -3387,8 +3506,10 @@ impl AuroraApp {
     ) -> impl IntoElement {
         let p = &self.palette;
         let vp = window.viewport_size();
-        let left = menu.x.min((f32::from(vp.width) - 280.0).max(12.0)).max(12.0);
-        let top = menu.y.min((f32::from(vp.height) - 240.0).max(52.0)).max(52.0);
+        let ratio = if self.settings.hide_ai_panel { 1.0 } else { self.split_ratio };
+        let reader_width = (f32::from(self.split_container_bounds.size.width) * ratio).max(320.0);
+        let left = menu.x.min(reader_width - 268.0).max(8.0);
+        let top = menu.y.min((f32::from(vp.height) - 290.0).max(48.0)).max(48.0);
         let char_count = menu.selected_text.chars().count();
 
         div()
@@ -3397,12 +3518,15 @@ impl AuroraApp {
             .left(px(left))
             .top(px(top))
             .w(px(260.0))
+            .max_h(px((f32::from(vp.height) - top - 8.0).max(80.0)))
+            .overflow_y_scroll()
             .p(px(5.0))
             .rounded(px(10.0))
             .bg(p.card_bg)
             .border_1()
             .border_color(p.with_alpha(p.accent, 0.30))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.render_annotation_actions(cx))
             .child(
                 div()
                     .flex()
@@ -4745,6 +4869,7 @@ impl Render for AuroraApp {
         let active_doc_kind = self.active_doc().map(|d| d.is_pdf());
         let entity_for_split = cx.entity().clone();
         let ctx_menu = self.context_menu.clone();
+        let annotation_menu = self.annotation_menu;
         let settings_tab = self.settings_tab;
         let ui_font = self.settings.ui_font.clone();
 
@@ -4754,7 +4879,9 @@ impl Render for AuroraApp {
             None => self.render_empty_reader_stage(cx).into_any_element(),
         };
 
-        let ai_workspace = self.render_ai_workspace(cx);
+        let hide_ai_panel = self.settings.hide_ai_panel;
+        let ai_workspace = (!hide_ai_panel).then(|| self.render_ai_workspace(cx));
+        let reader_width = if hide_ai_panel { 1.0 } else { self.split_ratio };
 
         div()
             .id("aurora-app-root")
@@ -4773,8 +4900,15 @@ impl Render for AuroraApp {
             .on_action(cx.listener(|this, _: &OpenDocumentAction, window, cx| {
                 this.open_file_dialog(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &CloseDocumentAction, _, cx| {
+                if !this.annotation_overlay_open() {
+                    if let Some(id) = this.active_doc().map(|doc| doc.id().to_owned()) {
+                        this.request_close_tab(&id, cx);
+                    }
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleSearchAction, window, cx| {
-                if this.active_doc().map(|d| d.is_pdf()).unwrap_or(false) {
+                if !this.annotation_overlay_open() && this.active_doc().is_some_and(OpenDocState::is_pdf) {
                     this.search_open = !this.search_open;
                     if this.search_open {
                         this.search_input.update(cx, |s, cx| s.focus(window, cx));
@@ -4783,7 +4917,7 @@ impl Render for AuroraApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleCaptureAction, _, cx| {
-                if this.active_doc().map(|d| d.is_pdf()).unwrap_or(false) {
+                if !this.annotation_overlay_open() && this.active_doc().is_some_and(OpenDocState::is_pdf) {
                     this.capture_mode = !this.capture_mode;
                     this.pdf_selection = None;
                     this.crop_drag = None;
@@ -4791,7 +4925,17 @@ impl Render for AuroraApp {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &EscapeAction, _, cx| {
+            .on_action(cx.listener(|this, _: &SaveAnnotationsAction, window, cx| {
+                this.save_active_annotations(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EscapeAction, window, cx| {
+                if this.annotation_menu.take().is_some() {
+                    cx.notify();
+                    return;
+                }
+                if this.dismiss_annotation_overlay(window, cx) {
+                    return;
+                }
                 this.context_menu = None;
                 this.capture_mode = false;
                 this.crop_drag = None;
@@ -4810,8 +4954,9 @@ impl Render for AuroraApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.context_menu.is_some() {
-                        this.context_menu = None;
+                    let context_open = this.context_menu.take().is_some();
+                    let annotation_open = this.annotation_menu.take().is_some();
+                    if context_open || annotation_open {
                         cx.notify();
                     }
                 }),
@@ -4841,7 +4986,7 @@ impl Render for AuroraApp {
                     )
                     .child(
                         div()
-                            .w(relative(self.split_ratio))
+                            .w(relative(reader_width))
                             .min_w(px(320.0))
                             .h_full()
                             .min_h_0()
@@ -4851,8 +4996,8 @@ impl Render for AuroraApp {
                             .child(left_stage),
                     )
                     // 5px Vertical Split Resizer
-                    .child(
-                        div()
+                    .when_some(ai_workspace, |el, workspace| {
+                        el.child(div()
                             .id("split-resizer")
                             .w(px(5.0))
                             .flex_shrink_0()
@@ -4869,17 +5014,23 @@ impl Render for AuroraApp {
                                     this.dragging_split = true;
                                 }),
                             )
-                            .child(div().w(px(2.0)).h(px(36.0)).rounded_full().bg(p.accent)),
-                    )
-                    .child(ai_workspace),
+                            .child(div().w(px(2.0)).h(px(36.0)).rounded_full().bg(p.accent)))
+                            .child(workspace)
+                    }),
             )
             // Floating Customizable Right-Click Context Menu
             .when_some(ctx_menu, |el, menu| {
                 el.child(self.render_context_menu(&menu, window, cx))
             })
+            .when_some(annotation_menu, |el, (menu, x)| {
+                el.child(self.render_annotation_menu(menu, x, window, cx))
+            })
             // Settings Modal
             .when_some(settings_tab, |el, tab| {
                 el.child(self.render_settings_modal(tab, window, cx))
+            })
+            .when(self.annotation_overlay_open(), |el| {
+                el.child(self.render_annotation_overlay(cx))
             })
     }
 }

@@ -22,7 +22,7 @@ impl Default for PageSize {
 }
 
 /// Normalized rectangle in top-left `[0.0, 1.0]` page coordinates.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NormRect {
     pub x: f32,
     pub y: f32,
@@ -57,7 +57,7 @@ pub struct PdfDocumentHandle {
     pub page_sizes: Vec<PageSize>,
     pub outline: Vec<PdfOutlineNode>,
     pub page_texts: Vec<String>,
-    page_cache: HashMap<(usize, u32), RenderedPageBitmap>,
+    page_cache: HashMap<(usize, u32, u32), RenderedPageBitmap>,
     thumb_cache: HashMap<usize, RenderedPageBitmap>,
 }
 
@@ -110,23 +110,21 @@ impl PdfDocumentHandle {
         zoom: f32,
         scale_factor: f32,
     ) -> Result<RenderedPageBitmap, String> {
-        let zoom_bucket = (zoom.clamp(0.5, 3.0) * 100.0).round() as u32;
-        if let Some(cached) = self.page_cache.get(&(page_number, zoom_bucket)) {
-            return Ok(cached.clone());
-        }
-
         let size = self.page_size(page_number);
         let dpr = scale_factor.clamp(1.0, 2.5);
         let target_w = ((size.width * zoom * dpr).round() as u32).clamp(16, 4096);
         let target_h = ((size.height * zoom * dpr).round() as u32).clamp(16, 4096);
+        let cache_key = (page_number, target_w, target_h);
+        if let Some(cached) = self.page_cache.get(&cache_key) {
+            return Ok(cached.clone());
+        }
 
         let bitmap = platform::rasterize_page(&self.raw_bytes, page_number, target_w, target_h)?;
         // Keep cache bounded around the most recently visited pages/zooms.
         if self.page_cache.len() > 24 {
             self.page_cache.clear();
         }
-        self.page_cache
-            .insert((page_number, zoom_bucket), bitmap.clone());
+        self.page_cache.insert(cache_key, bitmap.clone());
         Ok(bitmap)
     }
 
@@ -306,6 +304,7 @@ mod platform {
         fn CGContextSetRGBFillColor(ctx: *mut c_void, r: f64, g: f64, b: f64, a: f64);
         fn CGContextFillRect(ctx: *mut c_void, rect: CGRect);
         fn CGContextConcatCTM(ctx: *mut c_void, transform: CGAffineTransform);
+        fn CGContextScaleCTM(ctx: *mut c_void, sx: f64, sy: f64);
         fn CGContextDrawPDFPage(ctx: *mut c_void, page: *mut c_void);
     }
 
@@ -619,7 +618,15 @@ mod platform {
             } else {
                 0
             };
-            let transform = CGPDFPageGetDrawingTransform(cg_page, box_type, target_rect, 0, true);
+            let (_, page_size) = effective_page_size(cg_page);
+            let page_rect = CGRect {
+                origin: target_rect.origin,
+                size: CGSize { width: page_size.width as f64, height: page_size.height as f64 },
+            };
+            // CoreGraphics centers a page in a larger rectangle without enlarging it.
+            // Rotate and position at page size, then scale to the actual bitmap dimensions.
+            let transform = CGPDFPageGetDrawingTransform(cg_page, box_type, page_rect, 0, true);
+            CGContextScaleCTM(ctx, w as f64 / page_rect.size.width, h as f64 / page_rect.size.height);
             CGContextConcatCTM(ctx, transform);
             CGContextDrawPDFPage(ctx, cg_page);
 
@@ -965,6 +972,17 @@ startxref
                 .expect("should select sample PDF text");
             assert!(sel.text.contains("AuroraPDF"));
             assert!(!sel.line_rects.is_empty());
+
+            let retina = handle.render_page(1, 1.0, 2.0).unwrap();
+            assert_eq!((retina.width, retina.height), (600, 800));
+            // The first ink pixel should stay at the same normalized location on Retina.
+            let first_ink_row = |bitmap: &RenderedPageBitmap| {
+                let index = bitmap.bgra.chunks_exact(4)
+                    .position(|pixel| pixel[0].max(pixel[1]).max(pixel[2]) < 100)
+                    .expect("rendered PDF contains dark text");
+                (index / bitmap.width as usize) as f32 / bitmap.height as f32
+            };
+            assert!((first_ink_row(&bmp) - first_ink_row(&retina)).abs() < 0.01);
         }
     }
 }

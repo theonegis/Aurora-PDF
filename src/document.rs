@@ -3,6 +3,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use gpui::RenderImage;
 use scraper::{Html, Node, Selector};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -56,12 +57,14 @@ pub enum LoadedDocument {
     Pdf {
         file_name: String,
         path: String,
+        fingerprint: String,
         title: String,
         bytes: Vec<u8>,
     },
     Epub {
         file_name: String,
         path: String,
+        fingerprint: String,
         title: String,
         author: String,
         chapters: Vec<EpubChapter>,
@@ -84,6 +87,7 @@ pub fn load_document_from_path(path: &Path) -> Result<LoadedDocument, String> {
     let path_str = path.to_string_lossy().into_owned();
 
     let bytes = fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
+    let fingerprint = format!("{:x}", Sha256::digest(&bytes));
 
     match ext.as_str() {
         "pdf" => {
@@ -95,6 +99,7 @@ pub fn load_document_from_path(path: &Path) -> Result<LoadedDocument, String> {
             Ok(LoadedDocument::Pdf {
                 file_name,
                 path: path_str,
+                fingerprint,
                 title,
                 bytes,
             })
@@ -104,6 +109,7 @@ pub fn load_document_from_path(path: &Path) -> Result<LoadedDocument, String> {
             Ok(LoadedDocument::Epub {
                 file_name: file_name.clone(),
                 path: path_str,
+                fingerprint,
                 title: if parsed.title.is_empty() {
                     file_name
                 } else {

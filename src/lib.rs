@@ -1,3 +1,4 @@
+mod annotations;
 pub mod app_view;
 pub mod assets;
 pub mod config;
@@ -6,11 +7,11 @@ pub mod local_llm;
 pub mod pdf_engine;
 pub mod webview_manager;
 
-use app_view::{init_keybindings, AuroraApp};
+use app_view::{init_keybindings, AuroraApp, QuitAction};
 use assets::AuroraAssets;
 use gpui::{
-    point, px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds,
-    WindowKind, WindowOptions,
+    point, px, size, App, AppContext, Application, Bounds, Focusable, TitlebarOptions,
+    WindowBounds, WindowKind, WindowOptions,
 };
 use gpui_component::Root;
 
@@ -48,11 +49,35 @@ pub fn run() {
                 ..Default::default()
             };
 
-            cx.open_window(options, |window, cx| {
-                let app_view = cx.new(|cx| AuroraApp::new(window, cx));
-                cx.new(|cx| Root::new(app_view, window, cx))
-            })
-            .expect("failed to open AuroraPDF main window");
+            let main_window = cx
+                .open_window(options, |window, cx| {
+                    let app_view = cx.new(|cx| AuroraApp::new(window, cx));
+                    let weak_app = app_view.downgrade();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        weak_app
+                            .update(cx, |app, cx| app.should_close_window(cx))
+                            .unwrap_or(true)
+                    });
+                    app_view.read(cx).focus_handle(cx).focus(window);
+                    cx.new(|cx| Root::new(app_view, window, cx))
+                })
+                .expect("failed to open AuroraPDF main window");
+
+            cx.on_action(move |_: &QuitAction, cx| {
+                let _ = main_window.update(cx, |root, window, cx| {
+                    if let Ok(app) = root.view().clone().downcast::<AuroraApp>() {
+                        if app.update(cx, |app, cx| app.should_close_window(cx)) {
+                            window.remove_window();
+                        }
+                    }
+                });
+            });
+
+            #[cfg(target_os = "macos")]
+            cx.set_menus(vec![gpui::Menu {
+                name: "AuroraPDF".into(),
+                items: vec![gpui::MenuItem::action("退出 AuroraPDF", QuitAction)],
+            }]);
 
             cx.activate(true);
         });

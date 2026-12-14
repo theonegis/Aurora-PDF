@@ -514,6 +514,7 @@ dependencies = [
  "sha2 0.10.9",
  "smallvec",
  "smol",
+ "tempfile",
  "tokio",
  "url",
  "wry",
