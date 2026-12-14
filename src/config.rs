@@ -23,9 +23,9 @@ pub const AUTHOR_INFO: AuthorInfo = AuthorInfo {
     contact: "614106917@qq.com",
     homepage: "https://theonegis.github.io",
     license_name: "PolyForm Noncommercial License 1.0.0",
-    copyright: "Copyright (c) 2026 Zhenyu Tan",
+    copyright: "© 2026 Zhenyu Tan",
     license_summary:
-        "本软件可免费用于个人学习、教学、研究与非营利交流。任何商业使用、再分发或将其用于营利性服务前，均须事先获得作者书面同意。",
+        "个人学习、教学、研究和非营利交流可免费使用。商用、再分发或用于营利服务须事先取得作者书面同意。",
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

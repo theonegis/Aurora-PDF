@@ -9,16 +9,51 @@ const AURORA_LOGO_SVG: &[u8] = include_bytes!("../assets/aurora.svg");
 const SUPPORT_WECHAT_JPG: &[u8] = include_bytes!("../assets/support/IMG_2816.JPG");
 const SUPPORT_ALIPAY_JPG: &[u8] = include_bytes!("../assets/support/IMG_2817.JPG");
 
-/// Embedded application assets plus gpui-component's bundled SVG icon set.
+// Original SVGs from @phosphor-icons/core 2.1.1, Regular weight.
+macro_rules! phosphor_regular_icons {
+    ($($name:literal),+ $(,)?) => {
+        &[$((
+            concat!("icons/phosphor-regular/", $name, ".svg"),
+            include_bytes!(concat!("../assets/icons/phosphor-regular/", $name, ".svg")) as &[u8],
+        )),+]
+    };
+}
+
+const PHOSPHOR_REGULAR_ICONS: &[(&str, &[u8])] = phosphor_regular_icons![
+    "caret-down",
+    "corners-out",
+    "cursor-text",
+    "floppy-disk",
+    "folder-open",
+    "gear-six",
+    "highlighter",
+    "magnifying-glass",
+    "minus",
+    "note-pencil",
+    "notebook",
+    "plus",
+    "robot",
+    "selection",
+    "sidebar-simple",
+    "spinner-gap",
+    "text-underline",
+    "x",
+];
+
+/// Embedded application assets, Phosphor Regular icons and gpui-component icons.
 pub struct AuroraAssets;
 
 impl AssetSource for AuroraAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        match path.trim_start_matches('/') {
+        let path = path.trim_start_matches('/');
+        match path {
             "aurora.svg" => Ok(Some(Cow::Borrowed(AURORA_LOGO_SVG))),
             "support/IMG_2816.JPG" => Ok(Some(Cow::Borrowed(SUPPORT_WECHAT_JPG))),
             "support/IMG_2817.JPG" => Ok(Some(Cow::Borrowed(SUPPORT_ALIPAY_JPG))),
-            _ => gpui_component_assets::Assets.load(path),
+            _ => match PHOSPHOR_REGULAR_ICONS.iter().find(|(name, _)| *name == path) {
+                Some((_, bytes)) => Ok(Some(Cow::Borrowed(*bytes))),
+                None => gpui_component_assets::Assets.load(path),
+            },
         }
     }
 
@@ -28,6 +63,12 @@ impl AssetSource for AuroraAssets {
             items.push("aurora.svg".into());
             items.push("support/IMG_2816.JPG".into());
             items.push("support/IMG_2817.JPG".into());
+        }
+        if matches!(
+            path.trim_end_matches('/'),
+            "" | "." | "icons" | "icons/phosphor-regular"
+        ) {
+            items.extend(PHOSPHOR_REGULAR_ICONS.iter().map(|(path, _)| (*path).into()));
         }
         Ok(items)
     }
@@ -53,4 +94,31 @@ pub fn decode_data_url_to_render_image(data_url: &str) -> Option<Arc<RenderImage
         .unwrap_or(data_url);
     let bytes = BASE64.decode(raw_b64.trim()).ok()?;
     decode_bytes_to_render_image(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_phosphor_and_bundled_icons() {
+        let assets = AuroraAssets;
+        for &(icon, bytes) in PHOSPHOR_REGULAR_ICONS {
+            assert_eq!(assets.load(icon).unwrap().as_deref(), Some(bytes));
+        }
+        for bundled in [
+            "icons/chevron-left.svg",
+            "icons/chevron-right.svg",
+            "icons/close.svg",
+        ] {
+            let loaded = assets.load(bundled).unwrap();
+            assert!(loaded.is_some(), "missing bundled icon {bundled}");
+        }
+        for dir in ["icons", "icons/phosphor-regular"] {
+            let icon_list = assets.list(dir).unwrap();
+            for &(icon, _) in PHOSPHOR_REGULAR_ICONS {
+                assert!(icon_list.iter().any(|item| item.as_ref() == icon));
+            }
+        }
+    }
 }

@@ -6,8 +6,8 @@ use crate::annotations::{AnnotationAnchor, AnnotationBook};
 use crate::assets::decode_data_url_to_render_image;
 use crate::config::{
     default_context_commands, format_prompt_template, load_settings, parse_hex_rgb, rgb_u8,
-    save_settings, AppSettings, ContextCommand, EpubLayoutMode, EpubPaperTheme, LocalEndpointKind,
-    ProviderId, ThemePalette, AUTHOR_INFO, AURORA_THEMES, SYSTEM_FONT_VALUE,
+    save_settings, AppSettings, ContextCommand, EpubLayoutMode, LocalEndpointKind, ProviderId,
+    ThemePalette, AUTHOR_INFO, AURORA_THEMES, SYSTEM_FONT_VALUE,
 };
 use crate::document::{
     copy_image_to_clipboard, load_document_from_path, EpubBlock, EpubChapter, EpubTocItem,
@@ -189,7 +189,6 @@ impl CropDragState {
 #[derive(Debug, Clone)]
 struct CapturedCrop {
     page_number: usize,
-    norm_rect: NormRect,
     data_url: String,
 }
 
@@ -255,6 +254,13 @@ impl OpenDocState {
         matches!(self, OpenDocState::Pdf { .. })
     }
 
+    fn default_capture_mode(&self) -> bool {
+        match self {
+            OpenDocState::Pdf { handle, .. } => handle.is_image_only_pdf(),
+            OpenDocState::Epub { .. } => false,
+        }
+    }
+
     fn annotations(&self) -> &AnnotationBook {
         match self {
             Self::Pdf { annotations, .. } | Self::Epub { annotations, .. } => annotations,
@@ -298,6 +304,8 @@ pub struct AuroraApp {
 
     // PDF interaction state
     page_bounds_map: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    pdf_stage_bounds: Rc<RefCell<Bounds<Pixels>>>,
+    pdf_bottom_bar_visible: bool,
     pdf_drag_selecting: bool,
     pdf_selection: Option<PdfDragSelection>,
     crop_dragging: bool,
@@ -333,6 +341,7 @@ pub struct AuroraApp {
     ui_font_dropdown_open: bool,
     epub_font_dropdown_open: bool,
     local_model_dropdown_open: bool,
+    command_list_scroll_handle: ScrollHandle,
 
     // Input entities
     search_input: Entity<InputState>,
@@ -398,6 +407,7 @@ impl AuroraApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("新增菜单名称（如：生成复习卡片）"));
         let new_cmd_template_input = cx.new(|cx| {
             InputState::new(window, cx)
+                .multi_line(true)
                 .placeholder("指令模板（支持 {{selection}} / {{book_title}} / {{page}}）")
         });
 
@@ -476,6 +486,8 @@ impl AuroraApp {
             composer_drag_start_h: DEFAULT_COMPOSER_HEIGHT,
             composer_height: DEFAULT_COMPOSER_HEIGHT,
             page_bounds_map: Rc::new(RefCell::new(HashMap::new())),
+            pdf_stage_bounds: Rc::new(RefCell::new(Bounds::default())),
+            pdf_bottom_bar_visible: false,
             pdf_drag_selecting: false,
             pdf_selection: None,
             crop_dragging: false,
@@ -505,6 +517,7 @@ impl AuroraApp {
             ui_font_dropdown_open: false,
             epub_font_dropdown_open: false,
             local_model_dropdown_open: false,
+            command_list_scroll_handle: ScrollHandle::new(),
             search_input,
             composer_input,
             custom_hex_input,
@@ -663,9 +676,12 @@ impl AuroraApp {
                             return;
                         }
                         this.active_doc_id = id;
-                        this.annotation_list_open = false;
                         this.annotation_message = None;
-                        this.capture_mode = false;
+                        this.capture_mode = this
+                            .active_doc()
+                            .map(OpenDocState::default_capture_mode)
+                            .unwrap_or(false);
+                        this.pdf_bottom_bar_visible = false;
                         this.pdf_selection = None;
                         this.crop_drag = None;
                         this.captured_crop = None;
@@ -698,16 +714,19 @@ impl AuroraApp {
                 .unwrap_or_default();
         }
         if self.docs.is_empty() {
-            self.capture_mode = false;
             self.search_open = false;
         }
+        self.capture_mode = self
+            .active_doc()
+            .map(OpenDocState::default_capture_mode)
+            .unwrap_or(false);
+        self.pdf_bottom_bar_visible = false;
         self.pdf_selection = None;
         self.crop_drag = None;
         self.captured_crop = None;
         self.epub_selection = None;
         self.context_menu = None;
         self.annotation_menu = None;
-        self.annotation_list_open = false;
         self.annotation_message = None;
         cx.notify();
     }
@@ -765,18 +784,126 @@ impl AuroraApp {
         self.apply_settings_change(cx);
     }
 
-    fn set_ai_panel_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        if self.settings.hide_ai_panel == hidden {
-            return;
+    fn right_panel_open(&self) -> bool {
+        !self.settings.hide_ai_panel || self.annotation_list_open
+    }
+
+    pub(super) fn set_ai_panel_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if !hidden && self.annotation_list_open {
+            self.annotation_list_open = false;
+            changed = true;
         }
-        self.settings.hide_ai_panel = hidden;
         if hidden {
-            self.dragging_split = false;
             self.dragging_composer = false;
             self.wry_manager.borrow_mut().hide_all();
+            if !self.annotation_list_open {
+                self.dragging_split = false;
+            }
         }
-        save_settings(&self.settings);
-        cx.notify();
+        if self.settings.hide_ai_panel != hidden {
+            self.settings.hide_ai_panel = hidden;
+            save_settings(&self.settings);
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn toggle_llm_panel(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.hide_ai_panel && !self.annotation_list_open {
+            self.set_ai_panel_hidden(true, cx);
+        } else {
+            self.annotation_list_open = false;
+            self.set_ai_panel_hidden(false, cx);
+        }
+    }
+
+    fn toggle_annotations_panel(&mut self, cx: &mut Context<Self>) {
+        if self.annotation_list_open {
+            self.annotation_list_open = false;
+            self.dragging_split = false;
+            cx.notify();
+        } else {
+            self.annotation_list_open = true;
+            self.annotation_menu = None;
+            self.context_menu = None;
+            self.set_ai_panel_hidden(true, cx);
+            cx.notify();
+        }
+    }
+
+    fn zoom_in_active_doc(&mut self, cx: &mut Context<Self>) {
+        match self.active_doc_mut() {
+            Some(OpenDocState::Pdf { zoom, .. }) => {
+                *zoom = (*zoom + 0.15).min(MAX_PDF_ZOOM);
+                cx.notify();
+            }
+            Some(OpenDocState::Epub { .. }) => {
+                self.settings.epub_font_size = (self.settings.epub_font_size + 1.0).min(24.0);
+                self.apply_settings_change(cx);
+            }
+            None => {}
+        }
+    }
+
+    fn zoom_out_active_doc(&mut self, cx: &mut Context<Self>) {
+        match self.active_doc_mut() {
+            Some(OpenDocState::Pdf { zoom, .. }) => {
+                *zoom = (*zoom - 0.15).max(MIN_PDF_ZOOM);
+                cx.notify();
+            }
+            Some(OpenDocState::Epub { .. }) => {
+                self.settings.epub_font_size = (self.settings.epub_font_size - 1.0).max(13.0);
+                self.apply_settings_change(cx);
+            }
+            None => {}
+        }
+    }
+
+    fn fit_pdf_to_panel(&mut self, cx: &mut Context<Self>) {
+        let stage_bounds = *self.pdf_stage_bounds.borrow();
+        let stage_w = f32::from(stage_bounds.size.width);
+        let stage_h = f32::from(stage_bounds.size.height);
+        if let Some(OpenDocState::Pdf {
+            handle,
+            current_page,
+            zoom,
+            ..
+        }) = self.active_doc_mut()
+        {
+            let page_size = handle.page_size(*current_page);
+            if let Some(fit) =
+                compute_fit_zoom(stage_w, stage_h, page_size.width, page_size.height)
+            {
+                *zoom = fit;
+                let target = (*current_page).saturating_sub(1);
+                self.pdf_scroll_handle.scroll_to_top_of_item(target);
+                cx.notify();
+            }
+        }
+    }
+
+    fn update_pdf_bottom_hover(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let is_pdf = self.active_doc().is_some_and(OpenDocState::is_pdf);
+        let next_visible = if !is_pdf
+            || self.annotation_overlay_open()
+            || self.settings_tab.is_some()
+            || self.pdf_drag_selecting
+            || self.crop_dragging
+            || self.dragging_split
+            || self.dragging_composer
+        {
+            false
+        } else {
+            let bounds = *self.pdf_stage_bounds.borrow();
+            is_in_pdf_bottom_hover_zone(pos, bounds)
+        };
+        if next_visible != self.pdf_bottom_bar_visible {
+            self.pdf_bottom_bar_visible = next_visible;
+            cx.notify();
+        }
     }
 
     fn open_settings(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1183,7 +1310,6 @@ impl AuroraApp {
                             Ok(data_url) => {
                                 self.captured_crop = Some(CapturedCrop {
                                     page_number: crop.page_number,
-                                    norm_rect: rect,
                                     data_url,
                                 });
                             }
@@ -1300,6 +1426,10 @@ impl AuroraApp {
         let p = &self.palette;
         let active_doc = self.active_doc();
         let active_doc_id = active_doc.map(|d| d.id().to_string()).unwrap_or_default();
+        let has_doc = active_doc.is_some();
+        let is_pdf = active_doc.is_some_and(OpenDocState::is_pdf);
+        let llm_panel_open = !self.settings.hide_ai_panel && !self.annotation_list_open;
+        let annotations_panel_open = self.annotation_list_open;
 
         let left_pad = if cfg!(target_os = "macos") {
             px(82.0)
@@ -1316,11 +1446,11 @@ impl AuroraApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .bg(p.chrome_bg)
             .border_b_1()
             .border_color(p.line)
-            // Left: Brand Logo + Open Document Tabs + Open Button
+            // Left: Document tabs and file actions
             .child(
                 div()
                     .flex()
@@ -1328,14 +1458,9 @@ impl AuroraApp {
                     .gap(px(6.0))
                     .min_w_0()
                     .child(
-                        img("aurora.svg")
-                            .size(px(22.0))
-                            .rounded(px(6.0))
-                            .flex_shrink_0(),
-                    )
-                    .child(
                         div()
                             .id("doc-tabs-strip")
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
@@ -1377,7 +1502,11 @@ impl AuroraApp {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.active_doc_id = doc_id.clone();
-                                        this.capture_mode = false;
+                                        this.capture_mode = this
+                                            .active_doc()
+                                            .map(OpenDocState::default_capture_mode)
+                                            .unwrap_or(false);
+                                        this.pdf_bottom_bar_visible = false;
                                         this.annotation_message = None;
                                         this.annotation_menu = None;
                                         this.pdf_selection = None;
@@ -1414,70 +1543,73 @@ impl AuroraApp {
                                             .id(SharedString::from(format!("close-{doc_id_close}")))
                                             .flex_shrink_0()
                                             .px(px(2.0))
-                                            .text_size(px(11.0))
-                                            .text_color(p.muted)
-                                            .hover(|this| this.text_color(p.ink))
+                                            .group("document-tab-close")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.request_close_tab(&doc_id_close, cx);
                                             }))
-                                            .child("✕"),
+                                            .child(
+                                                gpui::svg()
+                                                    .size(px(11.0))
+                                                    .text_color(p.muted)
+                                                    .group_hover("document-tab-close", |s| {
+                                                        s.text_color(p.ink)
+                                                    })
+                                                    .path("icons/phosphor-regular/x.svg"),
+                                            ),
                                     )
                             })),
                     )
                     .child(
-                        div()
-                            .id("open-file-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(28.0))
-                            .px(px(9.0))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(p.with_alpha(p.accent, 0.35))
-                            .bg(p.with_alpha(p.accent, 0.06))
-                            .text_color(p.accent)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .cursor_pointer()
-                            .hover(|this| this.bg(p.with_alpha(p.accent, 0.14)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_file_dialog(window, cx);
-                            }))
-                            .child(if self.loading_doc {
-                                "加载中…"
-                            } else {
-                                "＋ 打开文件"
-                            }),
+                        self.toolbar_group()
+                            .child(self.toolbar_icon_btn(
+                                "open-file-btn",
+                                if self.loading_doc {
+                                    "icons/phosphor-regular/spinner-gap.svg"
+                                } else {
+                                    "icons/phosphor-regular/folder-open.svg"
+                                },
+                                if self.loading_doc {
+                                    "加载中…"
+                                } else {
+                                    "打开文件 (⌘O)"
+                                },
+                                false,
+                                self.loading_doc,
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_file_dialog(window, cx);
+                                }),
+                            ))
+                            .child(self.toolbar_icon_btn(
+                                "toolbar-save-annotations",
+                                "icons/phosphor-regular/floppy-disk.svg",
+                                if cfg!(target_os = "macos") {
+                                    "保存批注 (⌘S)"
+                                } else {
+                                    "保存批注 (Ctrl+S)"
+                                },
+                                false,
+                                !has_doc,
+                                cx.listener(|this, _, window, cx| {
+                                    this.save_active_annotations(window, cx);
+                                }),
+                            )),
                     ),
             )
-            // Center: Context-Sensitive PDF / EPUB Controls
-            .when_some(active_doc, |el, doc| match doc {
-                OpenDocState::Pdf {
-                    handle,
-                    current_page,
-                    zoom,
-                    ..
-                } => {
-                    let cur_page = *current_page;
-                    let total = handle.num_pages;
-                    let cur_zoom = *zoom;
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .h(px(28.0))
-                            .px(px(4.0))
-                            .rounded(px(8.0))
-                            .bg(p.with_alpha(p.accent, 0.07))
-                            .border_1()
-                            .border_color(p.line)
-                            .flex_shrink_0()
-                            .child(self.ctrl_btn(
-                                "pdf-sidebar-toggle",
-                                "◧ 目录",
+            // Center: Icon-only Button Groups
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    // Group 1: Panel Toggles [目录, LLM, 批注]
+                    .child(
+                        self.toolbar_group()
+                            .child(self.toolbar_icon_btn(
+                                "toolbar-toggle-toc",
+                                "icons/phosphor-regular/sidebar-simple.svg",
+                                "显示/隐藏目录",
                                 self.sidebar_open,
                                 false,
                                 cx.listener(|this, _, _, cx| {
@@ -1485,76 +1617,70 @@ impl AuroraApp {
                                     cx.notify();
                                 }),
                             ))
-                            .child(self.ctrl_sep())
-                            .child(self.ctrl_btn(
-                                "pdf-prev-page",
-                                "‹",
-                                false,
-                                cur_page <= 1,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.jump_to_pdf_page(cur_page.saturating_sub(1).max(1), cx);
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .px(px(4.0))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.ink)
-                                    .child(format!("{cur_page} / {total}")),
-                            )
-                            .child(self.ctrl_btn(
-                                "pdf-next-page",
-                                "›",
-                                false,
-                                cur_page >= total,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.jump_to_pdf_page((cur_page + 1).min(total), cx);
-                                }),
-                            ))
-                            .child(self.ctrl_sep())
-                            .child(self.ctrl_btn(
-                                "pdf-zoom-out",
-                                "−",
-                                false,
+                            .child(self.toolbar_icon_btn(
+                                "toolbar-toggle-llm",
+                                "icons/phosphor-regular/robot.svg",
+                                "显示/隐藏 LLM 面板",
+                                llm_panel_open,
                                 false,
                                 cx.listener(|this, _, _, cx| {
-                                    if let Some(OpenDocState::Pdf { zoom, .. }) =
-                                        this.active_doc_mut()
-                                    {
-                                        *zoom = (*zoom - 0.15).max(MIN_PDF_ZOOM);
-                                        cx.notify();
-                                    }
+                                    this.toggle_llm_panel(cx);
                                 }),
                             ))
-                            .child(
-                                div()
-                                    .px(px(4.0))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.ink)
-                                    .child(format!("{}%", (cur_zoom * 100.0).round() as i32)),
-                            )
-                            .child(self.ctrl_btn(
+                            .child(self.toolbar_icon_btn(
+                                "toolbar-toggle-annotations",
+                                "icons/phosphor-regular/notebook.svg",
+                                "显示/隐藏批注面板",
+                                annotations_panel_open,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_annotations_panel(cx);
+                                }),
+                            )),
+                    )
+                    // Group 2: Zoom Controls [放大, 适合页面, 缩小]
+                    .child(
+                        self.toolbar_group()
+                            .child(self.toolbar_icon_btn(
                                 "pdf-zoom-in",
-                                "+",
+                                "icons/phosphor-regular/plus.svg",
+                                "放大",
                                 false,
-                                false,
+                                !has_doc,
                                 cx.listener(|this, _, _, cx| {
-                                    if let Some(OpenDocState::Pdf { zoom, .. }) =
-                                        this.active_doc_mut()
-                                    {
-                                        *zoom = (*zoom + 0.15).min(MAX_PDF_ZOOM);
-                                        cx.notify();
-                                    }
+                                    this.zoom_in_active_doc(cx);
                                 }),
                             ))
-                            .child(self.ctrl_sep())
-                            .child(self.ctrl_btn(
-                                "pdf-mode-select",
-                                "✎ 划词",
-                                !self.capture_mode,
+                            .child(self.toolbar_icon_btn(
+                                "pdf-zoom-fit",
+                                "icons/phosphor-regular/corners-out.svg",
+                                "适合页面",
                                 false,
+                                !is_pdf,
+                                cx.listener(|this, _, _, cx| {
+                                    this.fit_pdf_to_panel(cx);
+                                }),
+                            ))
+                            .child(self.toolbar_icon_btn(
+                                "pdf-zoom-out",
+                                "icons/phosphor-regular/minus.svg",
+                                "缩小",
+                                false,
+                                !has_doc,
+                                cx.listener(|this, _, _, cx| {
+                                    this.zoom_out_active_doc(cx);
+                                }),
+                            )),
+                    )
+                    // Group 3: Context Mode [划词, 截图]
+                    .child(
+                        self.toolbar_group()
+                            .child(self.toolbar_icon_btn(
+                                "pdf-mode-select",
+                                "icons/phosphor-regular/cursor-text.svg",
+                                "划词模式",
+                                has_doc && !self.capture_mode,
+                                !has_doc,
                                 cx.listener(|this, _, _, cx| {
                                     this.capture_mode = false;
                                     this.crop_drag = None;
@@ -1562,13 +1688,14 @@ impl AuroraApp {
                                     cx.notify();
                                 }),
                             ))
-                            .child(self.ctrl_btn(
+                            .child(self.toolbar_icon_btn(
                                 "pdf-mode-capture",
-                                "⛶ 截图",
-                                self.capture_mode,
-                                false,
+                                "icons/phosphor-regular/selection.svg",
+                                "区域截图模式 (⌘⇧A)",
+                                is_pdf && self.capture_mode,
+                                !is_pdf,
                                 cx.listener(|this, _, _, cx| {
-                                    this.capture_mode = !this.capture_mode;
+                                    this.capture_mode = true;
                                     this.pdf_selection = None;
                                     this.crop_drag = None;
                                     this.captured_crop = None;
@@ -1576,219 +1703,126 @@ impl AuroraApp {
                                 }),
                             )),
                     )
-                }
-                OpenDocState::Epub {
-                    chapters,
-                    current_chapter,
-                    ..
-                } => {
-                    let ch_num = *current_chapter + 1;
-                    let total_ch = chapters.len();
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .h(px(28.0))
-                            .px(px(4.0))
-                            .rounded(px(8.0))
-                            .bg(p.with_alpha(p.accent, 0.07))
-                            .border_1()
-                            .border_color(p.line)
-                            .flex_shrink_0()
-                            .child(self.ctrl_btn(
-                                "epub-sidebar-toggle",
-                                "◧ 目录",
-                                self.sidebar_open,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.sidebar_open = !this.sidebar_open;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(self.ctrl_sep())
-                            .child(
-                                div()
-                                    .px(px(4.0))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.ink)
-                                    .child(format!("Ch.{ch_num} / {total_ch}")),
-                            )
-                            .child(self.ctrl_sep())
-                            .child(self.ctrl_btn(
-                                "epub-layout-dual",
-                                "双栏",
-                                self.settings.epub_layout == EpubLayoutMode::Dual,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.settings.epub_layout = EpubLayoutMode::Dual;
-                                    this.apply_settings_change(cx);
-                                }),
-                            ))
-                            .child(self.ctrl_btn(
-                                "epub-layout-flow",
-                                "流式",
-                                self.settings.epub_layout == EpubLayoutMode::Flow,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.settings.epub_layout = EpubLayoutMode::Flow;
-                                    this.apply_settings_change(cx);
-                                }),
-                            ))
-                            .child(self.ctrl_sep())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .px(px(4.0))
-                                    .children(EpubPaperTheme::ALL.into_iter().map(|paper| {
-                                        let active = self.settings.epub_paper == paper;
-                                        div()
-                                            .id(SharedString::from(format!("paper-{}", paper.label())))
-                                            .size(px(14.0))
-                                            .rounded_full()
-                                            .bg(paper.dot_bg_color())
-                                            .border_2()
-                                            .border_color(if active {
-                                                p.accent
-                                            } else {
-                                                rgb(0x88a2a7)
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.settings.epub_paper = paper;
-                                                this.apply_settings_change(cx);
-                                            }))
-                                    })),
-                            ),
-                    )
-                }
-            })
-            // Right: Search + Settings
+                    // Group 4: Annotation Actions [高亮 ▾, 下划线, 批注]
+                    .child(self.render_annotation_toolbar(cx)),
+            )
+            // Far Right: Search + Settings
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .flex_shrink_0()
-                    .when(active_doc.is_some(), |el| {
-                        el.child(self.render_annotation_toolbar(cx))
+                    .when(self.search_open && is_pdf, |el| {
+                        el.child(
+                            div()
+                                .w(px(132.0))
+                                .h(px(28.0))
+                                .child(Input::new(&self.search_input)),
+                        )
                     })
-                    .when(
-                        self.search_open && active_doc.map(|d| d.is_pdf()).unwrap_or(false),
-                        |el| {
-                            el.child(
-                                div()
-                                    .w(px(138.0))
-                                    .h(px(28.0))
-                                    .child(Input::new(&self.search_input)),
-                            )
-                        },
-                    )
-                    .when(active_doc.map(|d| d.is_pdf()).unwrap_or(false), |el| {
-                        el.child(self.icon_pill_btn(
-                            "toggle-search-btn",
-                            "🔍 搜索",
-                            cx.listener(|this, _, window, cx| {
-                                this.search_open = !this.search_open;
-                                if this.search_open {
-                                    this.search_input.update(cx, |s, cx| s.focus(window, cx));
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(self.icon_pill_btn(
-                        "toggle-ai-panel",
-                        if self.settings.hide_ai_panel { "显示 AI" } else { "隐藏 AI" },
-                        cx.listener(|this, _, _, cx| {
-                            this.set_ai_panel_hidden(!this.settings.hide_ai_panel, cx);
-                        }),
-                    ))
-                    .child(self.icon_pill_btn(
-                        "open-settings-btn",
-                        "⚙ 设置",
-                        cx.listener(|this, _, window, cx| {
-                            this.open_settings(SettingsTab::Appearance, window, cx);
-                        }),
-                    )),
+                    .child(
+                        self.toolbar_group()
+                            .child(self.toolbar_icon_btn(
+                                "toggle-search-btn",
+                                "icons/phosphor-regular/magnifying-glass.svg",
+                                "搜索 (⌘F)",
+                                is_pdf && self.search_open,
+                                !is_pdf,
+                                cx.listener(|this, _, window, cx| {
+                                    this.search_open = !this.search_open;
+                                    if this.search_open {
+                                        this.search_input.update(cx, |s, cx| s.focus(window, cx));
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.toolbar_icon_btn(
+                                "open-settings-btn",
+                                "icons/phosphor-regular/gear-six.svg",
+                                "偏好设置",
+                                self.settings_tab.is_some(),
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_settings(SettingsTab::Appearance, window, cx);
+                                }),
+                            )),
+                    ),
             )
     }
 
-    fn ctrl_btn(
+    pub(super) fn toolbar_group(&self) -> gpui::Div {
+        let p = &self.palette;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .h(px(30.0))
+            .px(px(3.0))
+            .rounded(px(9.0))
+            .bg(p.with_alpha(p.accent, 0.045))
+            .border_1()
+            .border_color(p.line)
+            .flex_shrink_0()
+    }
+
+    pub(super) fn toolbar_icon_btn(
         &self,
-        id: &'static str,
-        label: impl Into<SharedString>,
+        id: impl Into<gpui::ElementId>,
+        icon_path: &'static str,
+        tooltip: impl Into<SharedString>,
         active: bool,
         disabled: bool,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> impl IntoElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let p = &self.palette;
+        let tip: SharedString = tooltip.into();
         let bg = if active {
-            p.accent
+            p.soft_accent
         } else {
             gpui::transparent_black().into()
         };
-        let fg = if active { p.on_accent } else { p.soft_ink };
+        let fg = if !active {
+            p.soft_ink
+        } else if p.is_dark {
+            p.ink
+        } else {
+            p.accent_deep
+        };
+        let hover_fg = p.ink;
 
         div()
-            .id(id)
+            .id(id.into())
             .flex()
             .items_center()
             .justify_center()
-            .h(px(22.0))
-            .px(px(8.0))
+            .w(px(26.0))
+            .h(px(24.0))
             .rounded(px(6.0))
             .bg(bg)
-            .text_color(fg)
-            .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .when(disabled, |el| el.opacity(0.45))
+            .group("toolbar-icon")
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+            .when(disabled, |el| el.opacity(0.42))
             .when(!disabled, |el| {
+                let hover_bg = p.with_alpha(p.accent, 0.20);
+                let pressed_bg = p.with_alpha(p.accent, 0.28);
                 el.cursor_pointer()
-                    .when(!active, |h| {
-                        let hover_bg = p.with_alpha(p.accent, 0.12);
-                        let hover_fg = p.ink;
-                        h.hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                    })
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(pressed_bg))
                     .on_click(on_click)
             })
-            .child(label.into())
-    }
-
-    fn ctrl_sep(&self) -> impl IntoElement {
-        div().w(px(1.0)).h(px(14.0)).bg(self.palette.line)
-    }
-
-    fn icon_pill_btn(
-        &self,
-        id: &'static str,
-        label: impl Into<SharedString>,
-        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> impl IntoElement {
-        let p = &self.palette;
-        let border_hover = p.accent;
-        let ink_hover = p.ink;
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(28.0))
-            .px(px(10.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(p.line)
-            .bg(p.card_bg)
-            .text_color(p.soft_ink)
-            .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .hover(move |s| s.border_color(border_hover).text_color(ink_hover))
-            .on_click(on_click)
-            .child(label.into())
+            .child(
+                gpui::svg()
+                    .flex_shrink_0()
+                    .size(px(16.0))
+                    .text_color(fg)
+                    .when(!disabled, |icon| {
+                        icon.group_hover("toolbar-icon", move |s| s.text_color(hover_fg))
+                    })
+                    .path(icon_path),
+            )
     }
 
     fn render_empty_reader_stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1924,6 +1958,8 @@ impl AuroraApp {
         let pdf_sel = self.pdf_selection.clone();
         let crop_drag = self.crop_drag.clone();
         let captured_crop = self.captured_crop.clone();
+        let pdf_stage_bounds_ref = self.pdf_stage_bounds.clone();
+        let pdf_bottom_bar_visible = self.pdf_bottom_bar_visible;
         let mut page_annotations = HashMap::<usize, Vec<_>>::new();
         if let Some(doc) = self.active_doc() {
             for annotation in &doc.annotations().items {
@@ -2158,6 +2194,16 @@ impl AuroraApp {
                     .relative()
                     .flex()
                     .flex_col()
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                *pdf_stage_bounds_ref.borrow_mut() = bounds;
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
                     .when(capture_mode, |el| {
                         el.child(
                             div()
@@ -2536,7 +2582,70 @@ impl AuroraApp {
                                         }),
                                     )
                             })),
-                    ),
+                    )
+                    .when(pdf_bottom_bar_visible, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(16.0))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("pdf-bottom-nav-bar")
+                                        .occlude()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .h(px(34.0))
+                                        .px(px(8.0))
+                                        .rounded_full()
+                                        .bg(p.with_alpha(p.card_bg, 0.96))
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .shadow_md()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(self.toolbar_icon_btn(
+                                            "pdf-prev-page",
+                                            "icons/chevron-left.svg",
+                                            "上一页",
+                                            false,
+                                            cur_page <= 1,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.jump_to_pdf_page(
+                                                    cur_page.saturating_sub(1).max(1),
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.ink)
+                                                .child(format!("{cur_page} / {num_pages}")),
+                                        )
+                                        .child(self.toolbar_icon_btn(
+                                            "pdf-next-page",
+                                            "icons/chevron-right.svg",
+                                            "下一页",
+                                            false,
+                                            cur_page >= num_pages,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.jump_to_pdf_page(
+                                                    (cur_page + 1).min(num_pages),
+                                                    cx,
+                                                );
+                                            }),
+                                        )),
+                                ),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -3506,7 +3615,11 @@ impl AuroraApp {
     ) -> impl IntoElement {
         let p = &self.palette;
         let vp = window.viewport_size();
-        let ratio = if self.settings.hide_ai_panel { 1.0 } else { self.split_ratio };
+        let ratio = if self.right_panel_open() {
+            self.split_ratio
+        } else {
+            1.0
+        };
         let reader_width = (f32::from(self.split_container_bounds.size.width) * ratio).max(320.0);
         let left = menu.x.min(reader_width - 268.0).max(8.0);
         let top = menu.y.min((f32::from(vp.height) - 290.0).max(48.0)).max(48.0);
@@ -4578,8 +4691,12 @@ impl AuroraApp {
                     .child(
                         div()
                             .id("cmd-editor-scroll")
-                            .max_h(px(240.0))
+                            .max_h(px(360.0))
+                            .flex_shrink_0()
+                            .pr(px(12.0))
                             .overflow_y_scroll()
+                            .track_scroll(&self.command_list_scroll_handle)
+                            .vertical_scrollbar(&self.command_list_scroll_handle)
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
@@ -4595,6 +4712,7 @@ impl AuroraApp {
                                     .bg(p.card_bg)
                                     .border_1()
                                     .border_color(p.line)
+                                    .flex_shrink_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(5.0))
@@ -4627,7 +4745,7 @@ impl AuroraApp {
                                             }),
                                     )
                                     .when_some(tpl_input, |el, input_ent| {
-                                        el.child(div().h(px(46.0)).child(Input::new(&input_ent).h_full()))
+                                        el.child(Input::new(&input_ent).h(px(138.0)).flex_shrink_0())
                                     })
                             })),
                     )
@@ -4637,7 +4755,7 @@ impl AuroraApp {
                             .flex_col()
                             .gap(px(7.0))
                             .child(Input::new(&self.new_cmd_label_input))
-                            .child(Input::new(&self.new_cmd_template_input))
+                            .child(Input::new(&self.new_cmd_template_input).h(px(96.0)).flex_shrink_0())
                             .child(
                                 div()
                                     .id("add-cmd-btn")
@@ -4727,14 +4845,11 @@ impl AuroraApp {
                         Some(AUTHOR_INFO.homepage.to_string()),
                         cx,
                     ))
-                    .child(self.info_row(
-                        "版权声明",
-                        format!("{} · {}", AUTHOR_INFO.copyright, AUTHOR_INFO.license_name),
-                        None,
-                        cx,
-                    ))
+                    .child(self.info_row("版权声明", AUTHOR_INFO.copyright, None, cx))
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_shrink_0()
                             .p(px(10.0))
                             .rounded(px(9.0))
                             .bg(p.card_bg)
@@ -4748,7 +4863,7 @@ impl AuroraApp {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.ink)
-                                    .child("使用许可说明："),
+                                    .child(AUTHOR_INFO.license_name),
                             )
                             .child(
                                 div()
@@ -4818,10 +4933,12 @@ impl AuroraApp {
             .justify_between()
             .gap(px(10.0))
             .text_size(px(12.0))
-            .child(div().text_color(p.muted).child(key))
+            .child(div().flex_shrink_0().text_color(p.muted).child(key))
             .child(if let Some(target) = url {
                 div()
                     .id(SharedString::from(format!("link-{key}")))
+                    .min_w_0()
+                    .text_right()
                     .text_color(p.accent)
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
@@ -4832,6 +4949,8 @@ impl AuroraApp {
                     .into_any_element()
             } else {
                 div()
+                    .min_w_0()
+                    .text_right()
                     .text_color(p.ink)
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(val_str)
@@ -4879,9 +4998,19 @@ impl Render for AuroraApp {
             None => self.render_empty_reader_stage(cx).into_any_element(),
         };
 
-        let hide_ai_panel = self.settings.hide_ai_panel;
-        let ai_workspace = (!hide_ai_panel).then(|| self.render_ai_workspace(cx));
-        let reader_width = if hide_ai_panel { 1.0 } else { self.split_ratio };
+        let right_panel_open = self.right_panel_open();
+        let right_panel: Option<AnyElement> = if self.annotation_list_open {
+            Some(self.render_annotations_panel(cx))
+        } else if !self.settings.hide_ai_panel {
+            Some(self.render_ai_workspace(cx).into_any_element())
+        } else {
+            None
+        };
+        let reader_width = if right_panel_open {
+            self.split_ratio
+        } else {
+            1.0
+        };
 
         div()
             .id("aurora-app-root")
@@ -4943,6 +5072,7 @@ impl Render for AuroraApp {
                 this.close_settings(cx);
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.update_pdf_bottom_hover(ev.position, cx);
                 this.update_drag_move(ev.position, cx);
             }))
             .on_mouse_up(
@@ -4996,7 +5126,7 @@ impl Render for AuroraApp {
                             .child(left_stage),
                     )
                     // 5px Vertical Split Resizer
-                    .when_some(ai_workspace, |el, workspace| {
+                    .when_some(right_panel, |el, panel| {
                         el.child(div()
                             .id("split-resizer")
                             .w(px(5.0))
@@ -5015,7 +5145,7 @@ impl Render for AuroraApp {
                                 }),
                             )
                             .child(div().w(px(2.0)).h(px(36.0)).rounded_full().bg(p.accent)))
-                            .child(workspace)
+                            .child(panel)
                     }),
             )
             // Floating Customizable Right-Click Context Menu
@@ -5105,4 +5235,71 @@ fn now_millis() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+fn compute_fit_zoom(stage_w: f32, stage_h: f32, page_w: f32, page_h: f32) -> Option<f32> {
+    if stage_w <= 1.0 || stage_h <= 1.0 || page_w <= 1.0 || page_h <= 1.0 {
+        return None;
+    }
+    let avail_w = (stage_w - 40.0).max(80.0);
+    let avail_h = (stage_h - 40.0).max(80.0);
+    let fit = (avail_w / page_w).min(avail_h / page_h);
+    Some(fit.clamp(MIN_PDF_ZOOM, MAX_PDF_ZOOM))
+}
+
+fn is_in_pdf_bottom_hover_zone(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> bool {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 40.0 || h <= 80.0 {
+        return false;
+    }
+    let x = f32::from(pos.x);
+    let y = f32::from(pos.y);
+    let left = f32::from(bounds.origin.x);
+    let top = f32::from(bounds.origin.y);
+    x >= left && x <= left + w && y >= top + h - 76.0 && y <= top + h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_fit_zoom_clamped_to_supported_range() {
+        assert_eq!(compute_fit_zoom(0.0, 600.0, 595.0, 842.0), None);
+        let fit = compute_fit_zoom(840.0, 882.0, 595.0, 842.0).unwrap();
+        assert!((fit - 1.0).abs() < 0.001);
+        assert_eq!(
+            compute_fit_zoom(4000.0, 4000.0, 200.0, 200.0),
+            Some(MAX_PDF_ZOOM)
+        );
+        assert_eq!(
+            compute_fit_zoom(200.0, 200.0, 2000.0, 2000.0),
+            Some(MIN_PDF_ZOOM)
+        );
+    }
+
+    #[test]
+    fn detects_pdf_bottom_hover_zone_boundaries() {
+        let bounds = Bounds {
+            origin: Point::new(px(100.0), px(50.0)),
+            size: gpui::size(px(600.0), px(500.0)),
+        };
+        assert!(is_in_pdf_bottom_hover_zone(
+            Point::new(px(300.0), px(520.0)),
+            bounds
+        ));
+        assert!(is_in_pdf_bottom_hover_zone(
+            Point::new(px(300.0), px(474.0)),
+            bounds
+        ));
+        assert!(!is_in_pdf_bottom_hover_zone(
+            Point::new(px(300.0), px(400.0)),
+            bounds
+        ));
+        assert!(!is_in_pdf_bottom_hover_zone(
+            Point::new(px(50.0), px(520.0)),
+            bounds
+        ));
+    }
 }

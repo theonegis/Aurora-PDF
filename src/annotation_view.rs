@@ -28,7 +28,6 @@ impl CloseTarget {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AnnotationMenu {
     Highlight,
-    Notes,
 }
 
 pub(super) struct NoteEditor {
@@ -173,7 +172,7 @@ pub(super) fn text_runs(
 
 impl AuroraApp {
     pub(super) fn annotation_overlay_open(&self) -> bool {
-        self.annotation_list_open || self.note_editor.is_some() || self.annotation_close.is_some()
+        self.note_editor.is_some() || self.annotation_close.is_some()
     }
 
     pub(super) fn annotation_draft_dirty(&self, id: &str, cx: &Context<Self>) -> bool {
@@ -187,6 +186,7 @@ impl AuroraApp {
         self.annotation_list_open = true;
         self.annotation_menu = None;
         self.context_menu = None;
+        self.set_ai_panel_hidden(true, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -418,9 +418,6 @@ impl AuroraApp {
             }
         } else if self.note_editor.take().is_some() {
             self.focus_handle.focus(window);
-        } else if self.annotation_list_open {
-            self.annotation_list_open = false;
-            self.focus_handle.focus(window);
         } else {
             return false;
         }
@@ -522,7 +519,7 @@ impl AuroraApp {
                     .into_any_element(),
             )
         } else {
-            ("文档批注", self.render_annotation_list(cx))
+            return div().into_any_element();
         };
 
         div()
@@ -598,53 +595,110 @@ impl AuroraApp {
     }
 
     pub(super) fn render_annotation_toolbar(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let dirty = self
-            .active_doc()
-            .is_some_and(|doc| doc.annotations().is_dirty());
-        let saved = self.annotation_message.as_deref() == Some("批注已保存。");
-        let label = if dirty {
-            "保存 ·"
-        } else if saved {
-            "已保存"
-        } else {
-            "保存"
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
+        let p = &self.palette;
+        let enabled = self
+            .selected_annotation(AnnotationKind::Underline)
+            .is_some();
+        let highlight_menu_open = self
+            .annotation_menu
+            .is_some_and(|(open, _)| open == AnnotationMenu::Highlight);
+
+        self.toolbar_group()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(
-                [
-                    (
-                        "annotation-highlight-menu",
-                        "高亮 ▾",
-                        AnnotationMenu::Highlight,
-                    ),
-                    ("annotation-notes-menu", "批注 ▾", AnnotationMenu::Notes),
-                ]
-                .into_iter()
-                .map(|(id, label, menu)| {
-                    self.icon_pill_btn(
-                        id,
-                        label,
-                        cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                            this.context_menu = None;
-                            this.annotation_menu =
-                                if this.annotation_menu.is_some_and(|(open, _)| open == menu) {
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(1.0))
+                    .child(self.toolbar_icon_btn(
+                        "toolbar-highlight-btn",
+                        "icons/phosphor-regular/highlighter.svg",
+                        "黄色高亮",
+                        false,
+                        !enabled,
+                        cx.listener(|this, _, window, cx| {
+                            this.annotate_selection(
+                                AnnotationKind::Highlight {
+                                    color: HighlightColor::Yellow,
+                                },
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("annotation-highlight-menu")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(18.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .bg(if highlight_menu_open {
+                                p.soft_accent
+                            } else {
+                                gpui::transparent_black().into()
+                            })
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new("选择高亮颜色")
+                                    .build(window, cx)
+                            })
+                            .when(!highlight_menu_open, |el| {
+                                let hover_bg = p.with_alpha(p.accent, 0.20);
+                                el.hover(move |s| s.bg(hover_bg))
+                            })
+                            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                                this.context_menu = None;
+                                this.annotation_menu = if this
+                                    .annotation_menu
+                                    .is_some_and(|(open, _)| open == AnnotationMenu::Highlight)
+                                {
                                     None
                                 } else {
-                                    Some((menu, event.position().x))
+                                    Some((AnnotationMenu::Highlight, event.position().x))
                                 };
-                            cx.notify();
-                        }),
-                    )
-                }),
+                                cx.notify();
+                            }))
+                            .child(
+                                gpui::svg()
+                                    .flex_shrink_0()
+                                    .size(px(12.0))
+                                    .text_color(if highlight_menu_open {
+                                        p.ink
+                                    } else {
+                                        p.soft_ink
+                                    })
+                                    .path("icons/phosphor-regular/caret-down.svg"),
+                            ),
+                    ),
             )
-            .child(self.icon_pill_btn(
-                "toolbar-save-annotations",
-                label,
-                cx.listener(|this, _, window, cx| this.save_active_annotations(window, cx)),
+            .child(self.toolbar_icon_btn(
+                "toolbar-underline-btn",
+                "icons/phosphor-regular/text-underline.svg",
+                "下划线",
+                false,
+                !enabled,
+                cx.listener(|this, _, window, cx| {
+                    this.annotate_selection(AnnotationKind::Underline, window, cx);
+                }),
+            ))
+            .child(self.toolbar_icon_btn(
+                "toolbar-note-btn",
+                "icons/phosphor-regular/note-pencil.svg",
+                "添加文字批注",
+                false,
+                !enabled,
+                cx.listener(|this, _, window, cx| {
+                    this.annotate_selection(
+                        AnnotationKind::Note {
+                            text: String::new(),
+                        },
+                        window,
+                        cx,
+                    );
+                }),
             ))
     }
 
@@ -657,10 +711,9 @@ impl AuroraApp {
     ) -> gpui::Div {
         let p = &self.palette;
         let width = match menu {
-            AnnotationMenu::Highlight => 216.0,
-            AnnotationMenu::Notes => 160.0,
+            AnnotationMenu::Highlight => 120.0,
         };
-        let left = (x - px(30.0)).clamp(
+        let left = (x - px(32.0)).clamp(
             px(8.0),
             (window.viewport_size().width - px(width + 8.0)).max(px(8.0)),
         );
@@ -669,14 +722,14 @@ impl AuroraApp {
             .is_some();
         div()
             .absolute()
-            .top(px(40.0))
+            .top(px(44.0))
             .left(left)
             .w(px(width))
             .occlude()
             .flex()
             .flex_col()
-            .gap(px(5.0))
-            .p(px(8.0))
+            .gap(px(2.0))
+            .p(px(4.0))
             .rounded(px(8.0))
             .bg(p.card_bg)
             .border_1()
@@ -686,31 +739,48 @@ impl AuroraApp {
             .when(!enabled, |el| {
                 el.child(
                     div()
+                        .px(px(8.0))
+                        .py(px(3.0))
                         .text_size(px(11.0))
                         .text_color(p.muted)
                         .child("请先选择文字"),
                 )
             })
-            .map(|el| match menu {
-                AnnotationMenu::Highlight => el.child(self.render_markup_actions(enabled, cx)),
-                AnnotationMenu::Notes => el
-                    .child(self.annotation_button(
-                        "add-note-menu",
-                        "添加文字批注",
-                        None,
-                        AnnotationKind::Note {
-                            text: String::new(),
-                        },
-                        enabled,
-                        cx,
-                    ))
-                    .child(self.mini_btn(
-                        "open-annotations",
-                        "批注列表",
-                        false,
-                        cx.listener(|this, _, window, cx| this.open_annotations(window, cx)),
-                    )),
-            })
+            .children(HighlightColor::OPTIONS.into_iter().enumerate().map(
+                |(index, color)| {
+                    div()
+                        .id(("highlight-menu-color", index))
+                        .w_full()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(if enabled { p.ink } else { p.muted })
+                        .child(
+                            div()
+                                .size(px(10.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(color.color()),
+                        )
+                        .child(format!("{}色", color.label()))
+                        .when(enabled, |el| {
+                            el.cursor_pointer()
+                                .hover(|el| el.bg(p.soft_accent))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.annotate_selection(
+                                        AnnotationKind::Highlight { color },
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                        })
+                        .when(!enabled, |el| el.opacity(0.55))
+                },
+            ))
     }
 
     pub(super) fn render_annotation_actions(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -766,18 +836,16 @@ impl AuroraApp {
                         },
                     )),
             )
-            .child(
-                div().flex().items_center().gap(px(4.0)).children(
-                    [
-                        ("annotation-underline", "下划线", AnnotationKind::Underline),
-                        ("annotation-strike", "删除线", AnnotationKind::Strikethrough),
-                    ]
-                    .into_iter()
-                    .map(|(id, label, kind)| {
-                        self.annotation_button(id, label, None, kind, enabled, cx)
-                    }),
+            .child(div().flex().items_center().gap(px(4.0)).child(
+                self.annotation_button(
+                    "annotation-underline",
+                    "下划线",
+                    None,
+                    AnnotationKind::Underline,
+                    enabled,
+                    cx,
                 ),
-            )
+            ))
     }
 
     fn annotation_button(
@@ -817,6 +885,151 @@ impl AuroraApp {
             .into_any_element()
     }
 
+    pub(super) fn render_annotations_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let doc_meta = self.active_doc().map(|doc| {
+            let annotations = doc.annotations();
+            (annotations.items.len(), annotations.is_dirty())
+        });
+
+        div()
+            .flex_1()
+            .min_w(px(300.0))
+            .h_full()
+            .min_h_0()
+            .bg(p.webview_bg)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(38.0))
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .bg(p.chrome_bg)
+                    .border_b_1()
+                    .border_color(p.line)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                gpui::svg()
+                                    .flex_shrink_0()
+                                    .size(px(14.0))
+                                    .text_color(p.accent)
+                                    .path("icons/phosphor-regular/notebook.svg"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.ink)
+                                    .child("批注列表"),
+                            )
+                            .when_some(doc_meta, |el, (count, dirty)| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(5.0))
+                                        .bg(p.soft_accent)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.accent)
+                                        .child(if dirty {
+                                            format!("{count} 条 · 未保存")
+                                        } else {
+                                            format!("{count} 条")
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when_some(self.annotation_message.clone(), |el, message| {
+                                el.child(
+                                    div()
+                                        .max_w(px(160.0))
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(p.accent)
+                                        .child(message),
+                                )
+                            })
+                            .when(doc_meta.is_some(), |el| {
+                                el.child(self.mini_btn(
+                                    "save-annotations",
+                                    "保存批注",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.save_active_annotations(window, cx)
+                                    }),
+                                ))
+                            })
+                            .child(self.toolbar_icon_btn(
+                                "close-annotations-panel",
+                                "icons/close.svg",
+                                "关闭批注面板",
+                                false,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.annotation_list_open = false;
+                                    this.annotation_message = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .child(if self.active_doc().is_some() {
+                        self.render_annotation_list(cx)
+                    } else {
+                        div()
+                            .my_auto()
+                            .p(px(18.0))
+                            .rounded(px(12.0))
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(p.line)
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.ink)
+                                    .child("暂无打开的文档"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(p.soft_ink)
+                                    .text_center()
+                                    .child("打开 PDF 或 EPUB 文档后可查看与管理批注。"),
+                            )
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_annotation_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(doc) = self.active_doc() else {
             return div().into_any_element();
@@ -824,38 +1037,17 @@ impl AuroraApp {
         let p = &self.palette;
         let annotations = doc.annotations();
         div()
+            .flex_1()
             .flex()
             .flex_col()
             .min_h_0()
             .gap(px(10.0))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(p.soft_ink)
-                            .child(format!(
-                                "{} · {} 条{}",
-                                doc.file_name(),
-                                annotations.items.len(),
-                                if annotations.is_dirty() {
-                                    " · 未保存"
-                                } else {
-                                    ""
-                                }
-                            )),
-                    )
-                    .child(self.mini_btn(
-                        "save-annotations",
-                        "保存批注",
-                        false,
-                        cx.listener(|this, _, window, cx| this.save_active_annotations(window, cx)),
-                    )),
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(p.soft_ink)
+                    .child(doc.file_name().to_owned()),
             )
             .when_some(annotations.load_error.clone(), |el, error| {
                 el.child(
@@ -871,13 +1063,13 @@ impl AuroraApp {
                         .py(px(22.0))
                         .text_size(px(13.0))
                         .text_color(p.muted)
-                        .child("选中文字后右键添加批注。"),
+                        .child("选中文字后可通过顶部批注栏或右键菜单添加批注。"),
                 )
             })
             .child(
                 div()
                     .id("annotation-list")
-                    .max_h(px(430.0))
+                    .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .flex()
@@ -900,6 +1092,7 @@ impl AuroraApp {
                                     .px(px(10.0))
                                     .py(px(8.0))
                                     .rounded(px(7.0))
+                                    .bg(p.card_bg)
                                     .border_1()
                                     .border_color(p.line)
                                     .flex()
@@ -936,10 +1129,7 @@ impl AuroraApp {
                                                         ("annotation-locate", index),
                                                         "定位",
                                                         true,
-                                                        cx.listener(move |this, _, window, cx| {
-                                                            this.dismiss_annotation_overlay(
-                                                                window, cx,
-                                                            );
+                                                        cx.listener(move |this, _, _, cx| {
                                                             match anchor {
                                                                 AnnotationAnchor::Pdf {
                                                                     page,

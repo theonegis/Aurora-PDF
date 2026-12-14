@@ -84,6 +84,16 @@ impl PdfDocumentHandle {
             .unwrap_or_default()
     }
 
+    /// Returns `true` when the PDF has essentially no extractable text (image/scanned PDF).
+    pub fn is_image_only_pdf(&self) -> bool {
+        let non_ws_chars: usize = self
+            .page_texts
+            .iter()
+            .map(|text| text.chars().filter(|ch| !ch.is_whitespace()).count())
+            .sum();
+        non_ws_chars < 10
+    }
+
     /// Searches all pages case-insensitively and returns 1-based matching page numbers.
     pub fn search_pages(&self, query: &str) -> Vec<usize> {
         let q = query.trim().to_lowercase();
@@ -966,6 +976,7 @@ startxref
 
         #[cfg(target_os = "macos")]
         {
+            assert!(!handle.is_image_only_pdf());
             assert_eq!(handle.search_pages("AuroraPDF"), vec![1]);
             let sel = handle
                 .select_text_between_points(1, (0.05, 0.13), (0.85, 0.14))
@@ -984,5 +995,15 @@ startxref
             };
             assert!((first_ink_row(&bmp) - first_ink_row(&retina)).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn detects_image_only_pdf_when_page_texts_lack_text() {
+        let mut handle = PdfDocumentHandle::from_bytes(sample_pdf_bytes()).unwrap();
+        handle.page_texts = vec![String::new(), "   \n\t ".into()];
+        assert!(handle.is_image_only_pdf());
+
+        handle.page_texts = vec!["12345".into(), "67890".into()];
+        assert!(!handle.is_image_only_pdf());
     }
 }
