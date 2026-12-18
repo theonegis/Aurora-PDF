@@ -17,6 +17,7 @@ use crate::local_llm::{
     spawn_local_llm_stream, spawn_test_connection, LocalChatMessage as ApiChatMessage,
     LocalChatRequest,
 };
+use crate::macos_gestures::PinchGestureMonitor;
 use crate::pdf_engine::{
     NormRect, PdfDocumentHandle, PdfOutlineNode, PdfTextSelection, RenderedPageBitmap,
     THUMB_LOGICAL_WIDTH,
@@ -356,6 +357,8 @@ pub struct AuroraApp {
     cmd_template_inputs: HashMap<String, Entity<InputState>>,
 
     _subscriptions: Vec<Subscription>,
+    _pinch_monitor: PinchGestureMonitor,
+    _pinch_task: gpui::Task<()>,
 }
 
 impl Focusable for AuroraApp {
@@ -467,6 +470,26 @@ impl AuroraApp {
         let wry_manager = Rc::new(RefCell::new(WryProviderManager::default()));
         let sessions = wry_manager.borrow().get_sessions();
 
+        let (pinch_monitor, pinch_rx) = PinchGestureMonitor::install();
+        let pinch_task = cx.spawn(async move |this, cx| {
+            while let Ok(first) = pinch_rx.recv().await {
+                let mut total_mag = first.magnification;
+                let mut last_x = first.window_x;
+                let mut last_y = first.window_y;
+                while let Ok(next) = pinch_rx.try_recv() {
+                    total_mag += next.magnification;
+                    last_x = next.window_x;
+                    last_y = next.window_y;
+                }
+                let updated = this.update(cx, |app, cx| {
+                    app.handle_pdf_pinch_magnify(total_mag, Point::new(px(last_x), px(last_y)), cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
+
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             settings,
@@ -534,6 +557,8 @@ impl AuroraApp {
             new_cmd_template_input,
             cmd_template_inputs: HashMap::new(),
             _subscriptions: subscriptions,
+            _pinch_monitor: pinch_monitor,
+            _pinch_task: pinch_task,
         };
         app.sync_command_template_inputs(window, cx);
         app
@@ -866,6 +891,28 @@ impl AuroraApp {
                 self.apply_settings_change(cx);
             }
             None => {}
+        }
+    }
+
+    fn handle_pdf_pinch_magnify(
+        &mut self,
+        magnification: f64,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_tab.is_some() {
+            return;
+        }
+        let stage_bounds = *self.pdf_stage_bounds.borrow();
+        if !is_in_pdf_panel(pos, stage_bounds) {
+            return;
+        }
+        if let Some(OpenDocState::Pdf { zoom, .. }) = self.active_doc_mut() {
+            let next_zoom = apply_pdf_pinch_zoom(*zoom, magnification);
+            if (next_zoom - *zoom).abs() >= 0.001 {
+                *zoom = next_zoom;
+                cx.notify();
+            }
         }
     }
 
@@ -1450,6 +1497,7 @@ impl AuroraApp {
         };
 
         div()
+            .id("top-chrome-titlebar")
             .h(px(TOOLBAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
@@ -1462,6 +1510,11 @@ impl AuroraApp {
             .bg(p.chrome_bg)
             .border_b_1()
             .border_color(p.line)
+            .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                if ev.click_count == 2 {
+                    window.zoom_window();
+                }
+            })
             // Left: Document tabs and file actions
             .child(
                 div()
@@ -1511,6 +1564,9 @@ impl AuroraApp {
                                     .cursor_pointer()
                                     .hover(|this| {
                                         this.bg(p.with_alpha(p.accent, 0.08)).text_color(p.ink)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.active_doc_id = doc_id.clone();
@@ -1732,6 +1788,9 @@ impl AuroraApp {
                             div()
                                 .w(px(132.0))
                                 .h(px(28.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(Input::new(&self.search_input)),
                         )
                     })
@@ -1773,6 +1832,7 @@ impl AuroraApp {
             .h(px(36.0))
             .px(px(2.0))
             .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     }
 
     pub(super) fn toolbar_icon_btn(
@@ -5291,6 +5351,27 @@ fn compute_fit_zoom(stage_w: f32, stage_h: f32, page_w: f32, page_h: f32) -> Opt
     Some(fit.clamp(MIN_PDF_ZOOM, MAX_PDF_ZOOM))
 }
 
+fn is_in_pdf_panel(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> bool {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 1.0 || h <= 1.0 {
+        return false;
+    }
+    let x = f32::from(pos.x);
+    let y = f32::from(pos.y);
+    let left = f32::from(bounds.origin.x);
+    let top = f32::from(bounds.origin.y);
+    x >= left && x <= left + w && y >= top && y <= top + h
+}
+
+fn apply_pdf_pinch_zoom(current_zoom: f32, magnification: f64) -> f32 {
+    if !magnification.is_finite() {
+        return current_zoom.clamp(MIN_PDF_ZOOM, MAX_PDF_ZOOM);
+    }
+    let factor = (magnification.clamp(-0.5, 0.5) as f32).exp();
+    (current_zoom * factor).clamp(MIN_PDF_ZOOM, MAX_PDF_ZOOM)
+}
+
 fn is_in_pdf_bottom_hover_zone(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> bool {
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
@@ -5345,5 +5426,33 @@ mod tests {
             Point::new(px(50.0), px(520.0)),
             bounds
         ));
+    }
+
+    #[test]
+    fn detects_pdf_panel_hit_area() {
+        let bounds = Bounds {
+            origin: Point::new(px(180.0), px(52.0)),
+            size: gpui::size(px(620.0), px(740.0)),
+        };
+        assert!(is_in_pdf_panel(Point::new(px(400.0), px(300.0)), bounds));
+        assert!(is_in_pdf_panel(Point::new(px(180.0), px(52.0)), bounds));
+        assert!(!is_in_pdf_panel(Point::new(px(100.0), px(300.0)), bounds));
+        assert!(!is_in_pdf_panel(Point::new(px(900.0), px(300.0)), bounds));
+        assert!(!is_in_pdf_panel(Point::new(px(400.0), px(20.0)), bounds));
+        assert!(!is_in_pdf_panel(
+            Point::new(px(400.0), px(300.0)),
+            Bounds::default()
+        ));
+    }
+
+    #[test]
+    fn computes_pdf_pinch_zoom_symmetrically_and_clamped() {
+        let zoomed_in = apply_pdf_pinch_zoom(1.0, 0.25);
+        assert!(zoomed_in > 1.25 && zoomed_in < 1.32);
+        let restored = apply_pdf_pinch_zoom(zoomed_in, -0.25);
+        assert!((restored - 1.0).abs() < 0.001);
+        assert_eq!(apply_pdf_pinch_zoom(2.9, 0.4), MAX_PDF_ZOOM);
+        assert_eq!(apply_pdf_pinch_zoom(0.55, -0.4), MIN_PDF_ZOOM);
+        assert_eq!(apply_pdf_pinch_zoom(1.2, f64::NAN), 1.2);
     }
 }

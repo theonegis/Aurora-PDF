@@ -4,6 +4,7 @@ pub mod assets;
 pub mod config;
 pub mod document;
 pub mod local_llm;
+mod macos_gestures;
 pub mod pdf_engine;
 pub mod webview_manager;
 
