@@ -898,6 +898,7 @@ impl AuroraApp {
             .h_full()
             .min_h_0()
             .bg(p.webview_bg)
+            .when(!cfg!(target_os = "macos"), |el| el.rounded_br(px(12.0)))
             .flex()
             .flex_col()
             .child(

@@ -87,6 +87,7 @@ fn build_child_webview(
     let raw_url = provider_url(provider.as_str())
         .ok_or_else(|| format!("未知的模型平台：{}", provider.as_str()))?;
 
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(unused_mut))]
     let mut builder = WebViewBuilder::new_with_web_context(web_context)
         .with_url(raw_url)
         .with_user_agent(DESKTOP_USER_AGENT)

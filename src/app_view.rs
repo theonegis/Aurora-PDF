@@ -17,7 +17,7 @@ use crate::local_llm::{
     spawn_local_llm_stream, spawn_test_connection, LocalChatMessage as ApiChatMessage,
     LocalChatRequest,
 };
-use crate::macos_gestures::PinchGestureMonitor;
+use crate::gestures::{PinchGestureMonitor, PinchPump};
 use crate::pdf_engine::{
     NormRect, PdfDocumentHandle, PdfOutlineNode, PdfTextSelection, RenderedPageBitmap,
     THUMB_LOGICAL_WIDTH,
@@ -25,10 +25,11 @@ use crate::pdf_engine::{
 use crate::webview_manager::{ProviderSessionInfo, WryProviderManager, WryWebViewSlot};
 use gpui::{
     actions, canvas, div, img, prelude::*, px, relative, rgb, AnyElement, App, Bounds,
-    ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
+    ClipboardItem, Context, CursorStyle, Decorations, DispatchPhase, Entity, FocusHandle, Focusable, FontWeight,
     HighlightStyle, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, RenderImage,
+    MouseDownEvent, MouseMoveEvent, Modifiers, ParentElement, Pixels, Point, Render, RenderImage,
     ScrollHandle, ScrollWheelEvent, SharedString, Styled, Subscription, TextLayout, Window,
+    WindowControlArea,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
@@ -127,6 +128,15 @@ pub fn sync_gpui_component_theme(palette: &ThemePalette, cx: &mut App) {
     theme.colors.muted_foreground = palette.muted.into();
     theme.colors.popover = palette.card_bg.into();
     theme.colors.popover_foreground = palette.ink.into();
+    // Root fills the window with theme.background and gpui-component's window
+    // border draws a square 1px frame. On Linux/Windows the rounded app root
+    // provides the visible surface, so keep the backdrop transparent instead
+    // of patching gpui-component.
+    #[cfg(not(target_os = "macos"))]
+    {
+        theme.colors.background = gpui::transparent_black();
+        theme.colors.window_border = gpui::transparent_black();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +308,7 @@ pub struct AuroraApp {
     note_input: Entity<InputState>,
 
     // Drag states
+    header_press_start: Option<Point<Pixels>>,
     dragging_split: bool,
     split_container_bounds: Bounds<Pixels>,
     dragging_composer: bool,
@@ -318,6 +329,7 @@ pub struct AuroraApp {
     pdf_thumbs_scroll_handle: ScrollHandle,
 
     // EPUB interaction state
+    epub_stage_bounds: Rc<RefCell<Bounds<Pixels>>>,
     epub_block_layouts: Rc<RefCell<HashMap<(usize, usize), (TextLayout, String)>>>,
     epub_drag_selecting: bool,
     epub_anchor_byte: Option<usize>,
@@ -359,6 +371,7 @@ pub struct AuroraApp {
     _subscriptions: Vec<Subscription>,
     _pinch_monitor: PinchGestureMonitor,
     _pinch_task: gpui::Task<()>,
+    _pinch_pump_task: gpui::Task<()>,
 }
 
 impl Focusable for AuroraApp {
@@ -470,7 +483,19 @@ impl AuroraApp {
         let wry_manager = Rc::new(RefCell::new(WryProviderManager::default()));
         let sessions = wry_manager.borrow().get_sessions();
 
-        let (pinch_monitor, pinch_rx) = PinchGestureMonitor::install();
+        let (pinch_monitor, pinch_rx) = PinchGestureMonitor::install(window);
+        let pinch_pump: Option<PinchPump> = pinch_monitor.pump();
+        let pinch_pump_task = cx.spawn(async move |_, cx| {
+            let Some(pump) = pinch_pump else {
+                return;
+            };
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                pump.pump();
+            }
+        });
         let pinch_task = cx.spawn(async move |this, cx| {
             while let Ok(first) = pinch_rx.recv().await {
                 let mut total_mag = first.magnification;
@@ -509,6 +534,7 @@ impl AuroraApp {
             annotation_close: None,
             annotation_message: None,
             note_input,
+            header_press_start: None,
             dragging_split: false,
             split_container_bounds: Bounds::default(),
             dragging_composer: false,
@@ -525,6 +551,7 @@ impl AuroraApp {
             captured_crop: None,
             pdf_scroll_handle: ScrollHandle::new(),
             pdf_thumbs_scroll_handle: ScrollHandle::new(),
+            epub_stage_bounds: Rc::new(RefCell::new(Bounds::default())),
             epub_block_layouts: Rc::new(RefCell::new(HashMap::new())),
             epub_drag_selecting: false,
             epub_anchor_byte: None,
@@ -559,6 +586,7 @@ impl AuroraApp {
             _subscriptions: subscriptions,
             _pinch_monitor: pinch_monitor,
             _pinch_task: pinch_task,
+            _pinch_pump_task: pinch_pump_task,
         };
         app.sync_command_template_inputs(window, cx);
         app
@@ -914,6 +942,51 @@ impl AuroraApp {
                 cx.notify();
             }
         }
+    }
+
+    /// Handles Ctrl/Cmd+wheel zoom in the capture phase so GPUI's built-in
+    /// scroll listener never scrolls at the same time.
+    fn handle_zoom_wheel(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) -> bool {
+        if !is_zoom_wheel_modifier(ev.modifiers)
+            || self.settings_tab.is_some()
+            || self.annotation_overlay_open()
+        {
+            return false;
+        }
+        if matches!(self.active_doc(), Some(OpenDocState::Pdf { .. })) {
+            let bounds = *self.pdf_stage_bounds.borrow();
+            if !is_in_pdf_panel(ev.position, bounds) {
+                return false;
+            }
+            let delta = ev.delta.pixel_delta(px(20.0));
+            let dy = f32::from(delta.y);
+            if let Some(OpenDocState::Pdf { zoom, .. }) = self.active_doc_mut() {
+                let next = apply_pdf_wheel_zoom(*zoom, dy);
+                if (next - *zoom).abs() >= 0.0005 {
+                    *zoom = next;
+                    cx.notify();
+                }
+            }
+            return true;
+        }
+        if matches!(self.active_doc(), Some(OpenDocState::Epub { .. })) {
+            let bounds = *self.epub_stage_bounds.borrow();
+            let sidebar_w = if self.sidebar_open { 184.0 } else { 0.0 };
+            if !is_in_expanded_panel(ev.position, bounds, sidebar_w, 0.0) {
+                return false;
+            }
+            let delta = ev.delta.pixel_delta(px(20.0));
+            let dy = f32::from(delta.y);
+            let next = (self.settings.epub_font_size + dy * 0.05)
+                .round()
+                .clamp(12.0, 28.0);
+            if (next - self.settings.epub_font_size).abs() >= 0.5 {
+                self.settings.epub_font_size = next;
+                self.apply_settings_change(cx);
+            }
+            return true;
+        }
+        false
     }
 
     fn fit_pdf_to_panel(&mut self, cx: &mut Context<Self>) {
@@ -1481,8 +1554,10 @@ impl AuroraApp {
         }
     }
 
-    fn render_top_chrome(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_top_chrome(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
+        let custom_window_controls = cfg!(target_os = "windows")
+            || matches!(window.window_decorations(), Decorations::Client { .. });
         let active_doc = self.active_doc();
         let active_doc_id = active_doc.map(|d| d.id().to_string()).unwrap_or_default();
         let has_doc = active_doc.is_some();
@@ -1510,10 +1585,34 @@ impl AuroraApp {
             .bg(p.chrome_bg)
             .border_b_1()
             .border_color(p.line)
-            .on_mouse_down(MouseButton::Left, |ev, window, _| {
-                if ev.click_count == 2 {
-                    window.zoom_window();
-                }
+            .when(!cfg!(target_os = "macos"), |el| {
+                el.rounded_tl(px(12.0)).rounded_tr(px(12.0))
+            })
+            .when(!cfg!(target_os = "macos"), |el| {
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, window, _| {
+                        if ev.click_count == 2 {
+                            this.header_press_start = None;
+                            window.zoom_window();
+                        } else {
+                            this.header_press_start = Some(ev.position);
+                        }
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| {
+                    if let Some(start) = this.header_press_start {
+                        let moved = (ev.position.x - start.x).abs()
+                            + (ev.position.y - start.y).abs();
+                        if moved > px(4.0) {
+                            this.header_press_start = None;
+                            window.start_window_move();
+                        }
+                    }
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
+                    this.header_press_start = None;
+                }))
             })
             // Left: Document tabs and file actions
             .child(
@@ -1820,8 +1919,171 @@ impl AuroraApp {
                                     this.open_settings(SettingsTab::Appearance, window, cx);
                                 }),
                             )),
-                    ),
+                    )
+                    .when(custom_window_controls, |el| {
+                        el.child(self.render_window_controls(window, cx))
+                    }),
             )
+    }
+
+    /// Render client-side window controls following each platform's native conventions.
+    ///
+    /// - Windows: each button is registered as a real `WindowControlArea`, so GPUI's
+    ///   native WndProc performs minimize/maximize/close. This keeps Win11 Snap Layout
+    ///   hover previews and native hit-testing. We deliberately do NOT attach an
+    ///   `on_click` handler there: doing so would either double-trigger the action or,
+    ///   if it stops propagation, cancel the native handling.
+    /// - Linux: GTK/Adwaita-style circular headerbar buttons with manual handlers,
+    ///   since Linux has no native control-area hit testing.
+    fn render_window_controls(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let windows_style = cfg!(target_os = "windows");
+
+        // Linux/GTK Adwaita-style headerbar buttons: ~28px circle, 6px gap,
+        // with a persistent translucent fill (the system theme draws one too).
+        // Windows: ~46px wide, flush square native hit targets, 12px glyphs.
+        let btn_w = if windows_style { px(46.0) } else { px(28.0) };
+        let btn_h = if windows_style { px(TOOLBAR_HEIGHT) } else { px(28.0) };
+        let radius = if windows_style { px(0.0) } else { px(999.0) };
+        let icon_size = if windows_style { px(12.0) } else { px(14.0) };
+        let gap = if windows_style { px(0.0) } else { px(6.0) };
+        // A persistent, theme-derived circular fill, akin to the system GTK
+        // headerbar button. soft_accent tracks the app's current light/dark theme.
+        let idle_bg = if windows_style {
+            p.with_alpha(p.ink, 0.0)
+        } else {
+            p.soft_accent
+        };
+        let hover_bg = p.with_alpha(p.ink, if windows_style { 0.08 } else { 0.14 });
+        let close_hover = rgb(0xe81123);
+        // gpui paints SVG as a monochrome mask tinted by text_color, so icons
+        // inherit the app theme instead of hard-coding the GTK theme's green.
+        let icon_color = p.ink;
+        let hover_icon_color = p.ink;
+
+        // Window glyph paths. On Linux these are the Colloid GTK theme's symbolic
+        // icons bundled as app assets; on Windows we keep gpui-component's glyphs
+        // since the buttons are real native hit targets there.
+        let (maximize_id, maximize_icon, maximize_area) = if window.is_maximized() {
+            (
+                "win-restore",
+                if windows_style {
+                    "icons/window-restore.svg"
+                } else {
+                    "icons/window-controls/window-restore.svg"
+                },
+                WindowControlArea::Max,
+            )
+        } else {
+            (
+                "win-maximize",
+                if windows_style {
+                    "icons/window-maximize.svg"
+                } else {
+                    "icons/window-controls/window-maximize.svg"
+                },
+                WindowControlArea::Max,
+            )
+        };
+
+        let btn = |id: &'static str,
+                   icon_path: &'static str,
+                   tooltip: &'static str,
+                   area: WindowControlArea,
+                   danger: bool,
+                   on_click: Option<
+                       Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static>,
+                   >| {
+            let tip: SharedString = tooltip.into();
+            let hover_color = if danger { close_hover } else { hover_bg };
+            let mut el = div()
+                .id(id)
+                .w(btn_w)
+                .h(btn_h)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(radius)
+                .bg(idle_bg)
+                .cursor_pointer()
+                .group("window-control")
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .hover(move |s| s.bg(hover_color));
+
+            if windows_style {
+                // On Windows the OS-native hit test owns the button; GPUI maps this
+                // area to HTMINBUTTON / HTMAXBUTTON / HTCLOSE and performs the action.
+                el = el.window_control_area(area);
+            } else if let Some(on_click) = on_click {
+                // On Linux client-side decorations must drive the action manually.
+                el = el
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(on_click);
+            }
+
+            el.child(
+                gpui::svg()
+                    .path(icon_path)
+                    .flex_shrink_0()
+                    .size(icon_size)
+                    .text_color(icon_color)
+                    .group_hover("window-control", move |s| s.text_color(hover_icon_color)),
+            )
+        };
+
+        // On Linux, stop the header's window-drag handler from seeing button clicks.
+        let container = if windows_style {
+            div()
+        } else {
+            div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        container
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .gap(gap)
+            .pl(if windows_style { px(0.0) } else { px(6.0) })
+            .child(btn(
+                "win-minimize",
+                if windows_style {
+                    "icons/window-minimize.svg"
+                } else {
+                    "icons/window-controls/window-minimize.svg"
+                },
+                "最小化",
+                WindowControlArea::Min,
+                false,
+                Some(Box::new(cx.listener(|_, _, window: &mut Window, _| {
+                    window.minimize_window()
+                }))),
+            ))
+            .child(btn(
+                maximize_id,
+                maximize_icon,
+                "最大化 / 还原",
+                maximize_area,
+                false,
+                Some(Box::new(cx.listener(|_, _, window: &mut Window, _| {
+                    window.zoom_window()
+                }))),
+            ))
+            .child(btn(
+                "win-close",
+                if windows_style {
+                    "icons/window-close.svg"
+                } else {
+                    "icons/window-controls/window-close.svg"
+                },
+                "关闭",
+                WindowControlArea::Close,
+                true,
+                Some(Box::new(cx.listener(|_, _, window: &mut Window, _| {
+                    window.remove_window()
+                }))),
+            ))
+            .into_any_element()
     }
 
     pub(super) fn toolbar_group(&self) -> gpui::Div {
@@ -2050,6 +2312,7 @@ impl AuroraApp {
                         .flex_shrink_0()
                         .h_full()
                         .bg(p.sidebar_bg)
+                        .when(!cfg!(target_os = "macos"), |el| el.rounded_bl(px(12.0)))
                         .border_r_1()
                         .border_color(p.line)
                         .p(px(10.0))
@@ -2301,16 +2564,16 @@ impl AuroraApp {
                             .gap(px(12.0))
                             .vertical_scrollbar(&self.pdf_scroll_handle)
                             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                                if ev.modifiers.platform || ev.modifiers.control {
+                                if is_zoom_wheel_modifier(ev.modifiers) {
                                     let delta = ev.delta.pixel_delta(px(20.0));
                                     let dy = f32::from(delta.y);
                                     if let Some(OpenDocState::Pdf { zoom, .. }) =
                                         this.active_doc_mut()
                                     {
-                                        *zoom = (*zoom * (dy * 0.004).exp())
-                                            .clamp(MIN_PDF_ZOOM, MAX_PDF_ZOOM);
+                                        *zoom = apply_pdf_wheel_zoom(*zoom, dy);
                                         cx.notify();
                                     }
+                                    cx.stop_propagation();
                                     return;
                                 }
                                 let top_page = this.pdf_scroll_handle.top_item() + 1;
@@ -2796,6 +3059,7 @@ impl AuroraApp {
         } else {
             (((safe_index + 1) as f32 / ch_list.len() as f32) * 100.0).round() as i32
         };
+        let epub_bounds_ref = self.epub_stage_bounds.clone();
 
         div()
             .flex_1()
@@ -2803,6 +3067,17 @@ impl AuroraApp {
             .size_full()
             .flex()
             .overflow_hidden()
+            .relative()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        *epub_bounds_ref.borrow_mut() = bounds;
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .when(sidebar_open, |el| {
                 el.child(
                     div()
@@ -2810,6 +3085,7 @@ impl AuroraApp {
                         .flex_shrink_0()
                         .h_full()
                         .bg(p.sidebar_bg)
+                        .when(!cfg!(target_os = "macos"), |el| el.rounded_bl(px(12.0)))
                         .border_r_1()
                         .border_color(p.line)
                         .p(px(10.0))
@@ -2941,7 +3217,7 @@ impl AuroraApp {
                     .gap(px(14.0))
                     .vertical_scrollbar(&self.epub_scroll_handle)
                     .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                        if ev.modifiers.platform || ev.modifiers.control {
+                        if is_zoom_wheel_modifier(ev.modifiers) {
                             let delta = ev.delta.pixel_delta(px(20.0));
                             let dy = f32::from(delta.y);
                             let next = (this.settings.epub_font_size + dy * 0.05)
@@ -2951,6 +3227,7 @@ impl AuroraApp {
                                 this.settings.epub_font_size = next;
                                 this.apply_settings_change(cx);
                             }
+                            cx.stop_propagation();
                             return;
                         }
                         let top_ch = this.epub_scroll_handle.top_item();
@@ -3192,9 +3469,38 @@ impl AuroraApp {
             .into_any_element()
     }
 
+    /// Effective UI font: an explicit user choice wins; otherwise pick one
+    /// installed font that covers both CJK and Latin glyphs. This avoids
+    /// mixed-font fallback, which gives Chinese and English different
+    /// ascent/descent and therefore visibly misaligned baselines.
+    fn effective_ui_font(&self) -> Option<SharedString> {
+        if self.settings.ui_font != SYSTEM_FONT_VALUE && !self.settings.ui_font.is_empty() {
+            return Some(SharedString::from(self.settings.ui_font.clone()));
+        }
+
+        #[cfg(target_os = "macos")]
+        let candidates = ["PingFang SC", "PingFang TC", "Hiragino Sans GB"];
+        #[cfg(target_os = "windows")]
+        let candidates = ["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"];
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let candidates = [
+            "Noto Sans CJK SC",
+            "Source Han Sans SC",
+            "WenQuanYi Micro Hei",
+            "Droid Sans Fallback",
+        ];
+
+        self.system_fonts
+            .iter()
+            .find(|font| candidates.iter().any(|c| font.eq_ignore_ascii_case(c)))
+            .cloned()
+            .map(SharedString::from)
+    }
+
     fn render_ai_workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
         let active_provider = self.settings.active_provider;
+        let pill_font = self.effective_ui_font();
         let is_cloud = active_provider.is_cloud();
         let show_webview = is_cloud
             && self.settings_tab.is_none()
@@ -3208,6 +3514,7 @@ impl AuroraApp {
             .h_full()
             .min_h_0()
             .bg(p.webview_bg)
+            .when(!cfg!(target_os = "macos"), |el| el.rounded_br(px(12.0)))
             .flex()
             .flex_col()
             // Model bar
@@ -3254,8 +3561,10 @@ impl AuroraApp {
                                         gpui::transparent_black().into()
                                     })
                                     .text_size(px(12.5))
+                                    .line_height(px(20.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if active { p.accent } else { p.soft_ink })
+                                    .when_some(pill_font.clone(), |el, font| el.font_family(font))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(p.soft_accent).text_color(p.ink))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -4181,7 +4490,7 @@ impl AuroraApp {
                                                 this.apply_settings_change(cx);
                                             }),
                                         ))
-                                        .children(self.system_fonts.iter().take(60).enumerate().map(
+                                        .children(self.system_fonts.iter().enumerate().map(
                                             |(idx, fname)| {
                                                 let fn_c = fname.clone();
                                                 let active = self.settings.ui_font == *fname;
@@ -4302,7 +4611,7 @@ impl AuroraApp {
                                                 this.apply_settings_change(cx);
                                             }),
                                         ))
-                                        .children(self.system_fonts.iter().take(60).enumerate().map(
+                                        .children(self.system_fonts.iter().enumerate().map(
                                             |(idx, fname)| {
                                                 let fn_c = fname.clone();
                                                 let active = self.settings.epub_font == *fname;
@@ -5091,10 +5400,11 @@ impl Render for AuroraApp {
         let p = self.palette.clone();
         let active_doc_kind = self.active_doc().map(|d| d.is_pdf());
         let entity_for_split = cx.entity().clone();
+        let entity_for_zoom_wheel = cx.entity().clone();
         let ctx_menu = self.context_menu.clone();
         let annotation_menu = self.annotation_menu;
         let settings_tab = self.settings_tab;
-        let ui_font = self.settings.ui_font.clone();
+        let ui_font = self.effective_ui_font();
 
         let left_stage: AnyElement = match active_doc_kind {
             Some(true) => self.render_pdf_viewer(window, cx),
@@ -5125,11 +5435,10 @@ impl Render for AuroraApp {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .when(!cfg!(target_os = "macos"), |el| el.rounded(px(12.0)))
             .bg(p.canvas_bg)
             .text_color(p.ink)
-            .when(ui_font != SYSTEM_FONT_VALUE && !ui_font.is_empty(), |el| {
-                el.font_family(SharedString::from(ui_font))
-            })
+            .when_some(ui_font, |el, font| el.font_family(font))
             .on_action(cx.listener(|this, _: &OpenDocumentAction, window, cx| {
                 this.open_file_dialog(window, cx);
             }))
@@ -5194,6 +5503,30 @@ impl Render for AuroraApp {
                         cx.notify();
                     }
                 }),
+            )
+            // Capture Ctrl/Cmd+wheel before GPUI's built-in scroll listener.
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let entity = entity_for_zoom_wheel.clone();
+                        window.on_mouse_event(
+                            move |ev: &ScrollWheelEvent, phase, _window, cx| {
+                                if phase == DispatchPhase::Capture
+                                    && is_zoom_wheel_modifier(ev.modifiers)
+                                {
+                                    let handled =
+                                        entity.update(cx, |app, cx| app.handle_zoom_wheel(ev, cx));
+                                    if handled {
+                                        cx.stop_propagation();
+                                    }
+                                }
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .size_full(),
             )
             // Unified toolbar
             .child(self.render_top_chrome(window, cx))
@@ -5351,7 +5684,7 @@ fn compute_fit_zoom(stage_w: f32, stage_h: f32, page_w: f32, page_h: f32) -> Opt
     Some(fit.clamp(MIN_PDF_ZOOM, MAX_PDF_ZOOM))
 }
 
-fn is_in_pdf_panel(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> bool {
+fn is_in_bounds(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> bool {
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
     if w <= 1.0 || h <= 1.0 {
@@ -5364,12 +5697,44 @@ fn is_in_pdf_panel(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> bool {
     x >= left && x <= left + w && y >= top && y <= top + h
 }
 
+fn is_in_pdf_panel(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> bool {
+    is_in_bounds(pos, bounds)
+}
+
+fn is_in_expanded_panel(
+    pos: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    left_inset: f32,
+    top_inset: f32,
+) -> bool {
+    if !is_in_bounds(pos, bounds) {
+        return false;
+    }
+    let x = f32::from(pos.x);
+    let y = f32::from(pos.y);
+    x >= f32::from(bounds.origin.x) + left_inset
+        && y >= f32::from(bounds.origin.y) + top_inset
+}
+
 fn apply_pdf_pinch_zoom(current_zoom: f32, magnification: f64) -> f32 {
     if !magnification.is_finite() {
         return current_zoom.clamp(MIN_PDF_ZOOM, MAX_PDF_ZOOM);
     }
     let factor = (magnification.clamp(-0.5, 0.5) as f32).exp();
     (current_zoom * factor).clamp(MIN_PDF_ZOOM, MAX_PDF_ZOOM)
+}
+
+/// On macOS the platform modifier is Command; on Linux/Windows zoom is Ctrl+wheel.
+fn is_zoom_wheel_modifier(modifiers: Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.platform || modifiers.control
+    } else {
+        modifiers.control
+    }
+}
+
+fn apply_pdf_wheel_zoom(current_zoom: f32, delta_y: f32) -> f32 {
+    (current_zoom * (delta_y * 0.004).exp()).clamp(MIN_PDF_ZOOM, MAX_PDF_ZOOM)
 }
 
 fn is_in_pdf_bottom_hover_zone(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> bool {
@@ -5454,5 +5819,27 @@ mod tests {
         assert_eq!(apply_pdf_pinch_zoom(2.9, 0.4), MAX_PDF_ZOOM);
         assert_eq!(apply_pdf_pinch_zoom(0.55, -0.4), MIN_PDF_ZOOM);
         assert_eq!(apply_pdf_pinch_zoom(1.2, f64::NAN), 1.2);
+    }
+
+    #[test]
+    fn computes_pdf_wheel_zoom_and_respects_platform_modifier() {
+        let zoomed_in = apply_pdf_wheel_zoom(1.0, 25.0);
+        assert!((zoomed_in - 0.1_f32.exp()).abs() < 0.001);
+        let restored = apply_pdf_wheel_zoom(zoomed_in, -25.0);
+        assert!((restored - 1.0).abs() < 0.001);
+        assert_eq!(apply_pdf_wheel_zoom(2.95, 500.0), MAX_PDF_ZOOM);
+        assert_eq!(apply_pdf_wheel_zoom(0.55, -500.0), MIN_PDF_ZOOM);
+
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(is_zoom_wheel_modifier(ctrl));
+        assert!(!is_zoom_wheel_modifier(Modifiers::default()));
+        #[cfg(not(target_os = "macos"))]
+        assert!(!is_zoom_wheel_modifier(Modifiers {
+            platform: true,
+            ..Default::default()
+        }));
     }
 }

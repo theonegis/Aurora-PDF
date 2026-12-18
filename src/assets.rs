@@ -25,6 +25,7 @@ const PHOSPHOR_REGULAR_ICONS: &[(&str, &[u8])] = phosphor_regular_icons![
     "book-open-text",
     "caret-down",
     "chats-circle",
+    "corners-in",
     "corners-out",
     "cursor-text",
     "floppy-disk",
@@ -47,6 +48,29 @@ const PHOSPHOR_REGULAR_ICONS: &[(&str, &[u8])] = phosphor_regular_icons![
     "x",
 ];
 
+// Window control glyphs copied from the system GTK icon theme (Colloid), so
+// the Linux headerbar buttons match the native look. gpui renders SVGs as a
+// single-color mask tinted by `text_color`, so only the shape matters here;
+// the color follows the app theme just as GTK tints its symbolic icons.
+const WINDOW_CONTROL_ICONS: &[(&str, &[u8])] = &[
+    (
+        "icons/window-controls/window-minimize.svg",
+        include_bytes!("../assets/icons/window-controls/window-minimize.svg") as &[u8],
+    ),
+    (
+        "icons/window-controls/window-maximize.svg",
+        include_bytes!("../assets/icons/window-controls/window-maximize.svg") as &[u8],
+    ),
+    (
+        "icons/window-controls/window-restore.svg",
+        include_bytes!("../assets/icons/window-controls/window-restore.svg") as &[u8],
+    ),
+    (
+        "icons/window-controls/window-close.svg",
+        include_bytes!("../assets/icons/window-controls/window-close.svg") as &[u8],
+    ),
+];
+
 /// Embedded application assets, Phosphor Regular icons and gpui-component icons.
 pub struct AuroraAssets;
 
@@ -57,9 +81,12 @@ impl AssetSource for AuroraAssets {
             "aurora.svg" => Ok(Some(Cow::Borrowed(AURORA_LOGO_SVG))),
             "support/IMG_2816.JPG" => Ok(Some(Cow::Borrowed(SUPPORT_WECHAT_JPG))),
             "support/IMG_2817.JPG" => Ok(Some(Cow::Borrowed(SUPPORT_ALIPAY_JPG))),
-            _ => match PHOSPHOR_REGULAR_ICONS.iter().find(|(name, _)| *name == path) {
+            _ => match WINDOW_CONTROL_ICONS.iter().find(|(name, _)| *name == path) {
                 Some((_, bytes)) => Ok(Some(Cow::Borrowed(*bytes))),
-                None => gpui_component_assets::Assets.load(path),
+                None => match PHOSPHOR_REGULAR_ICONS.iter().find(|(name, _)| *name == path) {
+                    Some((_, bytes)) => Ok(Some(Cow::Borrowed(*bytes))),
+                    None => gpui_component_assets::Assets.load(path),
+                },
             },
         }
     }
@@ -76,6 +103,12 @@ impl AssetSource for AuroraAssets {
             "" | "." | "icons" | "icons/phosphor-regular"
         ) {
             items.extend(PHOSPHOR_REGULAR_ICONS.iter().map(|(path, _)| (*path).into()));
+        }
+        if matches!(
+            path.trim_end_matches('/'),
+            "" | "." | "icons" | "icons/window-controls"
+        ) {
+            items.extend(WINDOW_CONTROL_ICONS.iter().map(|(path, _)| (*path).into()));
         }
         Ok(items)
     }
@@ -111,6 +144,9 @@ mod tests {
     fn loads_phosphor_and_bundled_icons() {
         let assets = AuroraAssets;
         for &(icon, bytes) in PHOSPHOR_REGULAR_ICONS {
+            assert_eq!(assets.load(icon).unwrap().as_deref(), Some(bytes));
+        }
+        for &(icon, bytes) in WINDOW_CONTROL_ICONS {
             assert_eq!(assets.load(icon).unwrap().as_deref(), Some(bytes));
         }
         for bundled in [

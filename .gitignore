@@ -1,2 +1,5 @@
 .DS_Store
 /target/
+.workbuddy/
+# 不提交第三方库源码副本（统一使用 crates.io 原版依赖）
+/vendor/

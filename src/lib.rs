@@ -4,7 +4,7 @@ pub mod assets;
 pub mod config;
 pub mod document;
 pub mod local_llm;
-mod macos_gestures;
+mod gestures;
 pub mod pdf_engine;
 pub mod webview_manager;
 
@@ -12,15 +12,36 @@ use app_view::{init_keybindings, AuroraApp, QuitAction};
 use assets::AuroraAssets;
 use gpui::{
     point, px, size, App, AppContext, Application, Bounds, Focusable, TitlebarOptions,
-    WindowBounds, WindowKind, WindowOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
 };
 use gpui_component::Root;
 
 /// Launches the native GPUI + Wry AuroraPDF desktop application.
 pub fn run() {
+    // wry/WebKitGTK 要求在创建任何 WebView 前初始化 GTK（仅限 Linux）。
+    #[cfg(target_os = "linux")]
+    if let Err(err) = gtk::init() {
+        eprintln!("GTK 初始化失败：{err}");
+        std::process::exit(1);
+    }
+
     Application::new()
         .with_assets(AuroraAssets)
         .run(|cx: &mut App| {
+            // GPUI 不是 GTK 主循环，需手动泵送 GTK 事件，否则 WebKitGTK 无法工作。
+            #[cfg(target_os = "linux")]
+            cx.spawn(async move |cx| {
+                loop {
+                    while gtk::events_pending() {
+                        gtk::main_iteration_do(false);
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(16))
+                        .await;
+                }
+            })
+            .detach();
+
             gpui_component::init(cx);
             init_keybindings(cx);
 
@@ -35,15 +56,26 @@ pub fn run() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.0), px(580.0))),
+                // X11 的 WM_CLASS 与 Wayland 的 app_id，需与 desktop 文件的
+                // StartupWMClass 保持一致，否则任务栏无法正确关联图标。
+                app_id: Some("aurora-pdf".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("AuroraPDF".into()),
-                    appears_transparent: cfg!(target_os = "macos"),
+                    // Linux/Windows 使用自绘标题栏与窗口按钮；macOS 保留原生交通灯。
+                    appears_transparent: !cfg!(target_os = "macos"),
                     traffic_light_position: if cfg!(target_os = "macos") {
                         Some(point(px(14.0), px(19.0)))
                     } else {
                         None
                     },
                 }),
+                #[cfg(target_os = "linux")]
+                window_decorations: Some(WindowDecorations::Client),
+                window_background: if cfg!(target_os = "macos") {
+                    WindowBackgroundAppearance::Opaque
+                } else {
+                    WindowBackgroundAppearance::Transparent
+                },
                 focus: true,
                 show: true,
                 kind: WindowKind::Normal,
