@@ -20,7 +20,11 @@ macro_rules! phosphor_regular_icons {
 }
 
 const PHOSPHOR_REGULAR_ICONS: &[(&str, &[u8])] = phosphor_regular_icons![
+    "arrow-clockwise",
+    "arrow-up",
+    "book-open-text",
     "caret-down",
+    "chats-circle",
     "corners-out",
     "cursor-text",
     "floppy-disk",
@@ -35,8 +39,11 @@ const PHOSPHOR_REGULAR_ICONS: &[(&str, &[u8])] = phosphor_regular_icons![
     "robot",
     "selection",
     "sidebar-simple",
+    "sign-in",
     "spinner-gap",
+    "stop",
     "text-underline",
+    "trash",
     "x",
 ];
 

@@ -55,9 +55,10 @@ actions!(
 const CONTEXT_NAME: &str = "AuroraApp";
 const MIN_PDF_ZOOM: f32 = 0.5;
 const MAX_PDF_ZOOM: f32 = 3.0;
-const MIN_COMPOSER_HEIGHT: f32 = 88.0;
+const TOOLBAR_HEIGHT: f32 = 52.0;
+const MIN_COMPOSER_HEIGHT: f32 = 108.0;
 const MAX_COMPOSER_HEIGHT: f32 = 360.0;
-const DEFAULT_COMPOSER_HEIGHT: f32 = 136.0;
+const DEFAULT_COMPOSER_HEIGHT: f32 = 150.0;
 
 const FALLBACK_SYSTEM_FONTS: &[&str] = &[
     "PingFang SC",
@@ -150,6 +151,7 @@ struct LocalUiMessage {
     image_render: Option<Arc<RenderImage>>,
     tokens_per_sec: Option<f64>,
     streaming: bool,
+    stopped: bool,
     error: Option<String>,
 }
 
@@ -325,7 +327,7 @@ pub struct AuroraApp {
     context_menu: Option<SelectionContextMenuState>,
     wry_manager: Rc<RefCell<WryProviderManager>>,
     local_messages: Vec<LocalUiMessage>,
-    local_busy: bool,
+    local_generation: Option<gpui::Task<()>>,
     local_chat_scroll_handle: ScrollHandle,
     copied_msg_id: Option<String>,
     cloud_notice: String,
@@ -385,7 +387,7 @@ impl AuroraApp {
         let composer_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .multi_line(true)
-                .placeholder("向本地模型提问当前文档内容… (Enter 发送，Shift+Enter 换行)")
+                .placeholder("输入问题…")
         });
         let custom_hex_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("#348e9b");
@@ -412,6 +414,11 @@ impl AuroraApp {
         });
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(&composer_input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
         subscriptions.push(cx.subscribe_in(
             &search_input,
             window,
@@ -503,7 +510,7 @@ impl AuroraApp {
             context_menu: None,
             wry_manager,
             local_messages: Vec::new(),
-            local_busy: false,
+            local_generation: None,
             local_chat_scroll_handle: ScrollHandle::new(),
             copied_msg_id: None,
             cloud_notice: String::new(),
@@ -979,6 +986,7 @@ impl AuroraApp {
         image_data_url: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.stop_local_generation(cx);
         let ts = now_millis();
         let user_msg_id = format!("u-{ts}");
         let ai_msg_id = format!("a-{ts}");
@@ -990,6 +998,7 @@ impl AuroraApp {
             .local_messages
             .iter()
             .rev()
+            .filter(|m| !m.content.is_empty() || m.image_data_url.is_some())
             .take(8)
             .collect::<Vec<_>>()
             .into_iter()
@@ -1018,6 +1027,7 @@ impl AuroraApp {
             image_data_url,
             image_render: preview_render,
             tokens_per_sec: None,
+            stopped: false,
             streaming: false,
             error: None,
         });
@@ -1029,10 +1039,10 @@ impl AuroraApp {
             image_data_url: None,
             image_render: None,
             tokens_per_sec: None,
+            stopped: false,
             streaming: true,
             error: None,
         });
-        self.local_busy = true;
         self.local_chat_scroll_handle.scroll_to_bottom();
         cx.notify();
 
@@ -1046,46 +1056,48 @@ impl AuroraApp {
         };
 
         let rx = spawn_local_llm_stream(request);
-        cx.spawn(async move |this, cx| {
-            while let Ok(chunk) = rx.recv().await {
-                let finished = chunk.done;
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(msg) = this
-                        .local_messages
-                        .iter_mut()
-                        .find(|m| m.id == chunk.request_id)
-                    {
-                        if !chunk.delta.is_empty() {
-                            msg.content.push_str(&chunk.delta);
-                        }
-                        msg.streaming = !chunk.done;
-                        if chunk.error.is_some() {
-                            msg.error = chunk.error;
-                        }
-                        if chunk.tokens_per_sec.is_some() {
-                            msg.tokens_per_sec = chunk.tokens_per_sec;
-                        }
+        self.local_generation = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let chunk = rx.recv().await.ok();
+                let finished = chunk.as_ref().map_or(true, |chunk| chunk.done);
+                if this.update(cx, |this, cx| {
+                    let Some(msg) = this.local_messages.last_mut() else { return };
+                    if msg.id != ai_msg_id || !msg.streaming {
+                        return;
+                    }
+                    if let Some(chunk) = chunk {
+                        msg.content.push_str(&chunk.delta);
+                        msg.error = chunk.error;
+                        msg.tokens_per_sec = chunk.tokens_per_sec.or(msg.tokens_per_sec);
+                    } else {
+                        msg.error = Some("模型连接已断开".into());
                     }
                     if finished {
-                        this.local_busy = false;
+                        msg.streaming = false;
+                        this.local_generation = None;
                     }
                     this.local_chat_scroll_handle.scroll_to_bottom();
                     cx.notify();
-                });
-                if finished {
+                }).is_err() || finished {
                     break;
                 }
             }
-            let _ = this.update(cx, |this, cx| {
-                this.local_busy = false;
-                cx.notify();
-            });
-        })
-        .detach();
+        }));
+    }
+
+    fn stop_local_generation(&mut self, cx: &mut Context<Self>) {
+        // Cancelling the reader drops its channel and terminates the HTTP stream.
+        if self.local_generation.take().is_some() {
+            if let Some(msg) = self.local_messages.last_mut() {
+                msg.streaming = false;
+                msg.stopped = true;
+            }
+            cx.notify();
+        }
     }
 
     fn submit_local_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.local_busy {
+        if self.local_generation.is_some() {
             return;
         }
         let text = self.composer_input.read(cx).value().trim().to_string();
@@ -1438,7 +1450,7 @@ impl AuroraApp {
         };
 
         div()
-            .h(px(44.0))
+            .h(px(TOOLBAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
             .pl(left_pad)
@@ -1478,8 +1490,8 @@ impl AuroraApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .h(px(28.0))
-                                    .max_w(px(156.0))
+                                    .h(px(34.0))
+                                    .max_w(px(190.0))
                                     .px(px(9.0))
                                     .rounded(px(8.0))
                                     .border_1()
@@ -1523,7 +1535,7 @@ impl AuroraApp {
                                             .rounded(px(4.0))
                                             .bg(p.soft_accent)
                                             .text_color(p.accent)
-                                            .text_size(px(9.0))
+                                            .text_size(px(10.0))
                                             .font_weight(FontWeight::BOLD)
                                             .flex_shrink_0()
                                             .child(ext),
@@ -1532,7 +1544,7 @@ impl AuroraApp {
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(11.5))
+                                            .text_size(px(12.5))
                                             .child(fname),
                                     )
                                     .when(unsaved, |el| {
@@ -1638,6 +1650,7 @@ impl AuroraApp {
                                 }),
                             )),
                     )
+                    .child(div().w(px(1.0)).h(px(20.0)).bg(p.line))
                     // Group 2: Zoom Controls [放大, 适合页面, 缩小]
                     .child(
                         self.toolbar_group()
@@ -1672,6 +1685,7 @@ impl AuroraApp {
                                 }),
                             )),
                     )
+                    .child(div().w(px(1.0)).h(px(20.0)).bg(p.line))
                     // Group 3: Context Mode [划词, 截图]
                     .child(
                         self.toolbar_group()
@@ -1752,17 +1766,12 @@ impl AuroraApp {
     }
 
     pub(super) fn toolbar_group(&self) -> gpui::Div {
-        let p = &self.palette;
         div()
             .flex()
             .items_center()
             .gap(px(2.0))
-            .h(px(30.0))
-            .px(px(3.0))
-            .rounded(px(9.0))
-            .bg(p.with_alpha(p.accent, 0.045))
-            .border_1()
-            .border_color(p.line)
+            .h(px(36.0))
+            .px(px(2.0))
             .flex_shrink_0()
     }
 
@@ -1796,9 +1805,8 @@ impl AuroraApp {
             .flex()
             .items_center()
             .justify_center()
-            .w(px(26.0))
-            .h(px(24.0))
-            .rounded(px(6.0))
+            .size(px(32.0))
+            .rounded(px(9.0))
             .bg(bg)
             .group("toolbar-icon")
             .tooltip(move |window, cx| {
@@ -1816,7 +1824,7 @@ impl AuroraApp {
             .child(
                 gpui::svg()
                     .flex_shrink_0()
-                    .size(px(16.0))
+                    .size(px(20.0))
                     .text_color(fg)
                     .when(!disabled, |icon| {
                         icon.group_hover("toolbar-icon", move |s| s.text_color(hover_fg))
@@ -1836,7 +1844,7 @@ impl AuroraApp {
             .p(px(28.0))
             .child(
                 div()
-                    .w(px(440.0))
+                    .w(px(420.0))
                     .max_w_full()
                     .p(px(28.0))
                     .rounded(px(18.0))
@@ -1848,24 +1856,23 @@ impl AuroraApp {
                     .items_center()
                     .gap(px(12.0))
                     .child(
-                        img("aurora.svg")
-                            .size(px(72.0))
-                            .rounded(px(18.0)),
+                        gpui::svg().path("icons/phosphor-regular/book-open-text.svg")
+                            .size(px(52.0)).text_color(p.accent),
                     )
                     .child(
                         div()
-                            .text_size(px(18.0))
+                            .text_size(px(26.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.ink)
-                            .child("AuroraPDF · 智能体协同阅读器"),
+                            .child("AuroraPDF"),
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(13.5))
                             .text_color(p.soft_ink)
                             .text_center()
                             .line_height(relative(1.65))
-                            .child("打开本地 PDF 或 EPUB 电子书，划词右键或框选截图即可联动右侧豆包、DeepSeek、ChatGPT、Gemini 与本地 LLM。"),
+                            .child("打开 PDF 或 EPUB，选中文字或框选图片向 AI 提问"),
                     )
                     .when_some(self.status_error.clone(), |el, err| {
                         el.child(
@@ -1874,7 +1881,7 @@ impl AuroraApp {
                                 .py(px(6.0))
                                 .rounded(px(8.0))
                                 .bg(rgb(0xfde8ea))
-                                .text_size(px(11.5))
+                                .text_size(px(12.5))
                                 .text_color(rgb(0xc54758))
                                 .child(err),
                         )
@@ -1888,14 +1895,14 @@ impl AuroraApp {
                             .rounded(px(9.0))
                             .bg(p.accent)
                             .text_color(p.on_accent)
-                            .text_size(px(12.5))
+                            .text_size(px(13.5))
                             .font_weight(FontWeight::BOLD)
                             .cursor_pointer()
                             .hover(|s| s.bg(p.accent_deep))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_file_dialog(window, cx);
                             }))
-                            .child("＋ 打开 PDF / EPUB 文件 (⌘O)"),
+                            .child("打开文件"),
                     ),
             )
     }
@@ -2026,7 +2033,7 @@ impl AuroraApp {
                                     .gap(px(5.0))
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(px(12.0))
                                             .text_color(p.ink)
                                             .child(format!("搜索命中：{} 页", hits.len())),
                                     )
@@ -2044,7 +2051,7 @@ impl AuroraApp {
                                                     .rounded(px(4.0))
                                                     .bg(if active { p.accent } else { p.card_bg })
                                                     .text_color(if active { p.on_accent } else { p.ink })
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(11.5))
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.jump_to_pdf_page(hit_p, cx);
@@ -2119,7 +2126,7 @@ impl AuroraApp {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(px(12.0))
                                                 .font_weight(if active {
                                                     FontWeight::BOLD
                                                 } else {
@@ -2143,7 +2150,7 @@ impl AuroraApp {
                                     list.child(
                                         div()
                                             .p(px(8.0))
-                                            .text_size(px(11.5))
+                                            .text_size(px(12.5))
                                             .text_color(p.muted)
                                             .child("该 PDF 未内置大纲书签，可切换「缩略图」快速跳转。"),
                                     )
@@ -2163,7 +2170,7 @@ impl AuroraApp {
                                             } else {
                                                 gpui::transparent_black().into()
                                             })
-                                            .text_size(px(11.5))
+                                            .text_size(px(12.5))
                                             .text_color(if active { p.accent } else { p.soft_ink })
                                             .font_weight(if active {
                                                 FontWeight::BOLD
@@ -2214,7 +2221,7 @@ impl AuroraApp {
                                 .rounded_full()
                                 .bg(p.accent)
                                 .text_color(p.on_accent)
-                                .text_size(px(11.5))
+                                .text_size(px(12.5))
                                 .font_weight(FontWeight::BOLD)
                                 .child("⛶ 图片框选模式已启用：在任意页面按住左键拖拽选区，松开即可截图发给右侧模型（Esc 退出）"),
                         )
@@ -2360,7 +2367,7 @@ impl AuroraApp {
                                                             .rounded(px(4.0))
                                                             .bg(p.accent)
                                                             .text_color(p.on_accent)
-                                                            .text_size(px(10.0))
+                                                            .text_size(px(11.0))
                                                             .font_weight(FontWeight::BOLD)
                                                             .child(format!(
                                                                 "{} × {} px",
@@ -2401,7 +2408,7 @@ impl AuroraApp {
                                                                 .rounded(px(6.0))
                                                                 .bg(p.accent)
                                                                 .text_color(p.on_accent)
-                                                                .text_size(px(11.5))
+                                                                .text_size(px(12.5))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .cursor_pointer()
                                                                 .on_click(cx.listener(
@@ -2422,7 +2429,7 @@ impl AuroraApp {
                                                                 .py(px(6.0))
                                                                 .rounded(px(6.0))
                                                                 .text_color(p.ink)
-                                                                .text_size(px(11.5))
+                                                                .text_size(px(12.5))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .cursor_pointer()
                                                                 .hover(|s| s.bg(p.soft_accent))
@@ -2444,7 +2451,7 @@ impl AuroraApp {
                                                                 .py(px(6.0))
                                                                 .rounded(px(6.0))
                                                                 .text_color(p.ink)
-                                                                .text_size(px(11.5))
+                                                                .text_size(px(12.5))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .cursor_pointer()
                                                                 .hover(|s| s.bg(p.soft_accent))
@@ -2465,7 +2472,7 @@ impl AuroraApp {
                                                                 .py(px(6.0))
                                                                 .rounded(px(6.0))
                                                                 .text_color(p.muted)
-                                                                .text_size(px(11.5))
+                                                                .text_size(px(12.5))
                                                                 .cursor_pointer()
                                                                 .hover(|s| s.bg(p.soft_accent))
                                                                 .on_click(cx.listener(
@@ -2625,7 +2632,7 @@ impl AuroraApp {
                                         .child(
                                             div()
                                                 .px(px(6.0))
-                                                .text_size(px(11.5))
+                                                .text_size(px(12.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.ink)
                                                 .child(format!("{cur_page} / {num_pages}")),
@@ -2669,7 +2676,7 @@ impl AuroraApp {
                 gpui::transparent_black().into()
             })
             .text_center()
-            .text_size(px(11.0))
+            .text_size(px(12.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if active { p.ink } else { p.muted })
             .cursor_pointer()
@@ -2760,7 +2767,7 @@ impl AuroraApp {
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(13.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(p.ink)
                                         .truncate()
@@ -2769,7 +2776,7 @@ impl AuroraApp {
                                 .when(!book_author.is_empty(), |meta| {
                                     meta.child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.5))
                                             .text_color(p.muted)
                                             .truncate()
                                             .child(book_author.clone()),
@@ -2805,7 +2812,7 @@ impl AuroraApp {
                                         } else {
                                             gpui::transparent_black().into()
                                         })
-                                        .text_size(px(11.5))
+                                        .text_size(px(12.5))
                                         .font_weight(if active {
                                             FontWeight::BOLD
                                         } else {
@@ -2833,7 +2840,7 @@ impl AuroraApp {
                                     div()
                                         .flex()
                                         .justify_between()
-                                        .text_size(px(11.0))
+                                        .text_size(px(12.0))
                                         .text_color(p.ink)
                                         .child("章节进度")
                                         .child(
@@ -3110,7 +3117,7 @@ impl AuroraApp {
                                     .mb(px(16.0))
                                     .border_b_1()
                                     .border_color(paper.border_color())
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.0))
                                     .opacity(0.68)
                                     .child(ch_title.clone())
                                     .child(format!(
@@ -3143,10 +3150,10 @@ impl AuroraApp {
             .bg(p.webview_bg)
             .flex()
             .flex_col()
-            // 38px Model Bar
+            // Model bar
             .child(
                 div()
-                    .h(px(38.0))
+                    .h(px(44.0))
                     .flex_shrink_0()
                     .px(px(10.0))
                     .bg(p.chrome_bg)
@@ -3159,24 +3166,21 @@ impl AuroraApp {
                     .child(
                         div()
                             .id("model-pills-strip")
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(3.0))
                             .overflow_x_scroll()
                             .children(ProviderId::ALL.into_iter().map(|provider| {
                                 let active = active_provider == provider;
-                                let dot_color = if provider == ProviderId::Local {
-                                    p.accent
-                                } else {
-                                    rgb(0x22c55e)
-                                };
                                 div()
                                     .id(SharedString::from(format!("provider-{}", provider.as_str())))
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .h(px(26.0))
-                                    .px(px(9.0))
+                                    .h(px(30.0))
+                                    .flex_shrink_0()
+                                    .px(px(7.0))
                                     .rounded(px(7.0))
                                     .border_1()
                                     .border_color(if active {
@@ -3189,7 +3193,7 @@ impl AuroraApp {
                                     } else {
                                         gpui::transparent_black().into()
                                     })
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if active { p.accent } else { p.soft_ink })
                                     .cursor_pointer()
@@ -3197,7 +3201,6 @@ impl AuroraApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_provider(provider, cx);
                                     }))
-                                    .child(div().size(px(5.5)).rounded_full().bg(dot_color))
                                     .child(provider.label())
                             })),
                     )
@@ -3216,7 +3219,7 @@ impl AuroraApp {
                                         .rounded(px(6.0))
                                         .bg(p.soft_accent)
                                         .text_color(p.accent)
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .truncate()
                                         .child(self.cloud_notice.clone()),
@@ -3225,7 +3228,8 @@ impl AuroraApp {
                             .when(is_cloud, |el| {
                                 el.child(self.wv_mini_btn(
                                     "wv-login-btn",
-                                    "🔑",
+                                    "icons/phosphor-regular/sign-in.svg",
+                                    "登录",
                                     cx.listener(move |this, _, _, cx| {
                                         let res = this
                                             .wry_manager
@@ -3238,7 +3242,8 @@ impl AuroraApp {
                                 ))
                                 .child(self.wv_mini_btn(
                                     "wv-reload-btn",
-                                    "↻",
+                                    "icons/phosphor-regular/arrow-clockwise.svg",
+                                    "刷新",
                                     cx.listener(move |this, _, _, cx| {
                                         let _ = this
                                             .wry_manager
@@ -3251,15 +3256,18 @@ impl AuroraApp {
                             .when(!is_cloud, |el| {
                                 el.child(self.wv_mini_btn(
                                     "local-settings-btn",
-                                    "⚙",
+                                    "icons/phosphor-regular/gear-six.svg",
+                                    "模型设置",
                                     cx.listener(|this, _, window, cx| {
                                         this.open_settings(SettingsTab::Ai, window, cx);
                                     }),
                                 ))
                                 .child(self.wv_mini_btn(
                                     "local-clear-btn",
-                                    "🗑",
+                                    "icons/phosphor-regular/trash.svg",
+                                    "清空对话",
                                     cx.listener(|this, _, _, cx| {
+                                        this.stop_local_generation(cx);
                                         this.local_messages.clear();
                                         cx.notify();
                                     }),
@@ -3283,7 +3291,7 @@ impl AuroraApp {
                         el.child(
                             div()
                                 .p(px(24.0))
-                                .text_size(px(12.5))
+                                .text_size(px(13.5))
                                 .text_color(rgb(0xdb5d6b))
                                 .child(err),
                         )
@@ -3298,29 +3306,31 @@ impl AuroraApp {
         &self,
         id: &'static str,
         icon: &'static str,
+        label: &'static str,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
         let p = &self.palette;
         div()
             .id(id)
-            .size(px(24.0))
+            .size(px(28.0))
             .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(12.0))
+            .text_size(px(13.0))
             .text_color(p.muted)
             .cursor_pointer()
             .hover(|s| s.bg(p.soft_accent).text_color(p.ink))
             .on_click(on_click)
-            .child(icon)
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label).build(window, cx))
+            .child(gpui::svg().size(px(18.0)).text_color(p.soft_ink).path(icon))
     }
 
     fn render_local_llm_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
         let model_name = self.settings.local_model.clone();
         let composer_h = self.composer_height;
-        let busy = self.local_busy;
+        let busy = self.local_generation.is_some();
         let has_input = !self.composer_input.read(cx).value().trim().is_empty();
 
         div()
@@ -3338,7 +3348,8 @@ impl AuroraApp {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
-                    .p(px(14.0))
+                    .px(px(14.0))
+                    .my(px(12.0))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
@@ -3347,29 +3358,27 @@ impl AuroraApp {
                         el.child(
                             div()
                                 .my_auto()
-                                .p(px(18.0))
-                                .rounded(px(12.0))
-                                .bg(p.card_bg)
-                                .border_1()
-                                .border_color(p.with_alpha(p.accent, 0.30))
+                                .p(px(16.0))
                                 .flex()
                                 .flex_col()
                                 .items_center()
+                                .child(gpui::svg().size(px(36.0)).text_color(p.accent)
+                                    .path("icons/phosphor-regular/chats-circle.svg"))
                                 .gap(px(6.0))
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(px(14.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(p.ink)
-                                        .child("本地 LLM 交互视图就绪"),
+                                        .child(model_name.clone()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(13.0))
                                         .text_color(p.soft_ink)
                                         .text_center()
                                         .line_height(relative(1.6))
-                                        .child("选中左侧 PDF / EPUB 中的单词或句子右键提问，或使用「⛶ 截图」框选公式图片直接发送。服务地址与模型可在「设置 → AI 凭证与菜单」中配置。"),
+                                        .child("直接输入问题，或在文档中选中文字后右键提问。"),
                                 ),
                         )
                     })
@@ -3377,6 +3386,7 @@ impl AuroraApp {
                         if msg.is_user {
                             div()
                                 .w_full()
+                                .flex_shrink_0()
                                 .flex()
                                 .justify_end()
                                 .child(
@@ -3401,7 +3411,7 @@ impl AuroraApp {
                                                         .rounded(px(5.0))
                                                         .bg(p.accent)
                                                         .text_color(p.on_accent)
-                                                        .text_size(px(10.0))
+                                                        .text_size(px(11.0))
                                                         .font_weight(FontWeight::BOLD)
                                                         .child(label),
                                                 ),
@@ -3417,7 +3427,7 @@ impl AuroraApp {
                                         })
                                         .child(
                                             div()
-                                                .text_size(px(12.0))
+                                                .text_size(px(13.0))
                                                 .line_height(relative(1.5))
                                                 .text_color(p.ink)
                                                 .child(msg.content.clone()),
@@ -3430,6 +3440,7 @@ impl AuroraApp {
                             let is_copied = self.copied_msg_id.as_deref() == Some(msg_id.as_str());
                             div()
                                 .w_full()
+                                .flex_shrink_0()
                                 .px(px(13.0))
                                 .py(px(11.0))
                                 .rounded(px(12.0))
@@ -3447,7 +3458,7 @@ impl AuroraApp {
                                         .items_center()
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(px(12.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(p.accent)
                                                 .child(model_name.clone()),
@@ -3457,10 +3468,13 @@ impl AuroraApp {
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(8.0))
+                                                .when(msg.stopped, |meta| {
+                                                    meta.child(div().text_size(px(12.0)).text_color(p.muted).child("已停止"))
+                                                })
                                                 .when_some(msg.tokens_per_sec, |meta, tps| {
                                                     meta.child(
                                                         div()
-                                                            .text_size(px(10.5))
+                                                            .text_size(px(11.5))
                                                             .text_color(p.muted)
                                                             .child(format!("{tps:.1} tok/s")),
                                                     )
@@ -3477,7 +3491,7 @@ impl AuroraApp {
                                                             .rounded(px(5.0))
                                                             .border_1()
                                                             .border_color(p.line)
-                                                            .text_size(px(10.5))
+                                                            .text_size(px(11.5))
                                                             .text_color(p.soft_ink)
                                                             .cursor_pointer()
                                                             .hover(|s| s.bg(p.soft_accent))
@@ -3495,7 +3509,7 @@ impl AuroraApp {
                                 )
                                 .child(if let Some(err) = &msg.error {
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(13.0))
                                         .text_color(rgb(0xdb5d6b))
                                         .child(err.clone())
                                         .into_any_element()
@@ -3508,7 +3522,7 @@ impl AuroraApp {
                                         msg.content.clone()
                                     };
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(px(13.5))
                                         .line_height(relative(1.65))
                                         .text_color(p.ink)
                                         .child(body)
@@ -3525,9 +3539,6 @@ impl AuroraApp {
                     .h(px(8.0))
                     .w_full()
                     .flex_shrink_0()
-                    .bg(p.chrome_bg)
-                    .border_t_1()
-                    .border_color(p.line)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -3549,24 +3560,23 @@ impl AuroraApp {
                             .bg(p.with_alpha(p.accent, 0.45)),
                     ),
             )
-            // Bottom Composer Input + Send Button
             .child(
                 div()
-                    .h(px(composer_h))
+                    .id("local-composer-wrap")
+                    .mx(px(12.0))
+                    .mb(px(12.0))
+                    .h(px(composer_h - 12.0))
                     .flex_shrink_0()
-                    .w_full()
-                    .bg(p.chrome_bg)
-                    .px(px(10.0))
-                    .pt(px(6.0))
-                    .pb(px(10.0))
                     .flex()
-                    .items_end()
-                    .gap(px(8.0))
+                    .flex_col()
+                    .rounded(px(16.0))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.with_alpha(p.accent, 0.32))
+                    .shadow_sm()
                     .child(
                         div()
-                            .id("local-composer-wrap")
                             .flex_1()
-                            .h_full()
                             .min_h_0()
                             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                                 if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.shift {
@@ -3579,30 +3589,64 @@ impl AuroraApp {
                                     });
                                 }
                             }))
-                            .child(Input::new(&self.composer_input).h_full()),
+                            .child(Input::new(&self.composer_input).appearance(false).h_full()),
                     )
                     .child(
                         div()
-                            .id("local-send-btn")
-                            .h(px(34.0))
-                            .px(px(14.0))
-                            .rounded(px(8.0))
-                            .bg(p.accent)
-                            .text_color(p.on_accent)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::BOLD)
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
-                            .justify_center()
-                            .when(busy || !has_input, |el| el.opacity(0.5))
-                            .when(!busy && has_input, |el| {
-                                el.cursor_pointer()
-                                    .hover(|s| s.bg(p.accent_deep))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_local_composer(window, cx);
-                                    }))
-                            })
-                            .child(if busy { "生成中" } else { "发送" }),
+                            .justify_between()
+                            .pl(px(12.0))
+                            .pr(px(8.0))
+                            .pb(px(8.0))
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(p.muted)
+                                    .child(if busy { "正在生成…" } else { "Enter 发送 · Shift+Enter 换行" }),
+                            )
+                            .child(
+                                div()
+                                    .id("local-send-btn")
+                                    .size(px(34.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(if busy { p.ink } else { p.accent })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(
+                                            if busy { "停止生成" } else { "发送" },
+                                        ).build(window, cx)
+                                    })
+                                    .when(!busy && !has_input, |el| el.opacity(0.42))
+                                    .when(busy || has_input, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.opacity(0.85))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if busy {
+                                                    this.stop_local_generation(cx);
+                                                } else {
+                                                    this.submit_local_composer(window, cx);
+                                                }
+                                            }))
+                                    })
+                                    .child(
+                                        gpui::svg()
+                                            .size(px(20.0))
+                                            .text_color(if busy { p.card_bg } else { p.on_accent })
+                                            .path(if busy {
+                                                "icons/phosphor-regular/stop.svg"
+                                            } else {
+                                                "icons/phosphor-regular/arrow-up.svg"
+                                            }),
+                                    ),
+                            ),
                     ),
             )
     }
@@ -3650,7 +3694,7 @@ impl AuroraApp {
                     .mb(px(3.0))
                     .border_b_1()
                     .border_color(p.line)
-                    .text_size(px(10.0))
+                    .text_size(px(11.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(p.accent)
                     .child("发送选中内容至右侧 AI")
@@ -3670,7 +3714,7 @@ impl AuroraApp {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.ink)
                     .cursor_pointer()
@@ -3680,7 +3724,7 @@ impl AuroraApp {
                     }))
                     .child(label)
                     .when_some(shortcut, |el, kbd| {
-                        el.child(div().text_size(px(10.0)).opacity(0.72).child(kbd))
+                        el.child(div().text_size(px(11.0)).opacity(0.72).child(kbd))
                     })
             }))
     }
@@ -3751,7 +3795,7 @@ impl AuroraApp {
                                     .child(img("aurora.svg").size(px(22.0)).rounded(px(6.0)))
                                     .child(
                                         div()
-                                            .text_size(px(15.0))
+                                            .text_size(px(16.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(p.ink)
                                             .child("AuroraPDF 偏好设置"),
@@ -3848,7 +3892,7 @@ impl AuroraApp {
             } else {
                 gpui::transparent_black().into()
             })
-            .text_size(px(12.0))
+            .text_size(px(13.0))
             .font_weight(FontWeight::BOLD)
             .text_color(if active { p.accent } else { p.soft_ink })
             .cursor_pointer()
@@ -3901,14 +3945,14 @@ impl AuroraApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(14.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.accent)
                                     .child("🎨 主题颜色"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.0))
                                     .text_color(p.muted)
                                     .child(active_theme_label.to_string()),
                             ),
@@ -3960,7 +4004,7 @@ impl AuroraApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.0))
+                                            .text_size(px(11.0))
                                             .text_color(if selected { p.ink } else { p.muted })
                                             .font_weight(if selected {
                                                 FontWeight::BOLD
@@ -3985,7 +4029,7 @@ impl AuroraApp {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(13.0))
                                     .text_color(p.ink)
                                     .child("自定义主题主色 (Hex)"),
                             )
@@ -4020,7 +4064,7 @@ impl AuroraApp {
                                 div()
                                     .flex()
                                     .justify_between()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.ink)
                                     .child("软件 UI 字体（系统字体）")
@@ -4042,7 +4086,7 @@ impl AuroraApp {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .text_size(px(12.0))
+                                    .text_size(px(13.0))
                                     .text_color(p.ink)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -4122,14 +4166,14 @@ impl AuroraApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(14.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.accent)
                                     .child("📖 EPUB 电子书排版与系统字体"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.0))
                                     .text_color(p.muted)
                                     .child(format!("{}px", epub_fs.round() as i32)),
                             ),
@@ -4146,7 +4190,7 @@ impl AuroraApp {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.ink)
                                     .child("EPUB 阅读字体（从系统字体选择）"),
@@ -4163,7 +4207,7 @@ impl AuroraApp {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .text_size(px(12.0))
+                                    .text_size(px(13.0))
                                     .text_color(p.ink)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -4287,7 +4331,7 @@ impl AuroraApp {
             } else {
                 gpui::transparent_black().into()
             })
-            .text_size(px(11.5))
+            .text_size(px(12.5))
             .text_color(if active { p.accent } else { p.ink })
             .font_weight(if active {
                 FontWeight::BOLD
@@ -4322,7 +4366,7 @@ impl AuroraApp {
             .justify_between()
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(12.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(p.ink)
                     .child(title),
@@ -4337,7 +4381,7 @@ impl AuroraApp {
                         div()
                             .min_w(px(52.0))
                             .text_center()
-                            .text_size(px(11.5))
+                            .text_size(px(12.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.accent)
                             .child(value_label),
@@ -4366,7 +4410,7 @@ impl AuroraApp {
             } else {
                 p.soft_accent
             })
-            .text_size(px(10.5))
+            .text_size(px(11.5))
             .font_weight(FontWeight::BOLD)
             .text_color(if muted { p.muted } else { p.accent })
             .cursor_pointer()
@@ -4395,14 +4439,14 @@ impl AuroraApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(14.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.accent)
                                     .child("🔐 云端 LLM 登录凭证"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.0))
                                     .text_color(p.muted)
                                     .child("独立 Profile 持久化"),
                             ),
@@ -4432,7 +4476,7 @@ impl AuroraApp {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
-                                            .text_size(px(12.0))
+                                            .text_size(px(13.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(p.ink)
                                             .child(
@@ -4490,7 +4534,7 @@ impl AuroraApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(14.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.accent)
                                     .child("🦙 本地 LLM 服务 (Ollama / llama.cpp)"),
@@ -4559,7 +4603,7 @@ impl AuroraApp {
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.soft_ink)
                             .child("服务地址"),
@@ -4572,7 +4616,7 @@ impl AuroraApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.soft_ink)
                                     .child("模型列表"),
@@ -4602,7 +4646,7 @@ impl AuroraApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_size(px(12.0))
+                            .text_size(px(13.0))
                             .text_color(p.ink)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -4655,7 +4699,7 @@ impl AuroraApp {
                     .when(!ping_res.is_empty(), |el| {
                         el.child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.accent)
                                 .child(ping_res),
@@ -4672,7 +4716,7 @@ impl AuroraApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(14.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.accent)
                                     .child("🖱️ 自定义划词右键菜单"),
@@ -4723,7 +4767,7 @@ impl AuroraApp {
                                             .items_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(px(12.5))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(p.ink)
                                                     .child(header_label),
@@ -4764,7 +4808,7 @@ impl AuroraApp {
                                     .rounded(px(8.0))
                                     .bg(p.accent)
                                     .text_color(p.on_accent)
-                                    .text_size(px(12.0))
+                                    .text_size(px(13.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_center()
                                     .cursor_pointer()
@@ -4798,7 +4842,7 @@ impl AuroraApp {
                 gpui::transparent_black().into()
             })
             .text_center()
-            .text_size(px(11.0))
+            .text_size(px(12.0))
             .font_weight(FontWeight::BOLD)
             .text_color(if active { p.on_accent } else { p.muted })
             .cursor_pointer()
@@ -4820,14 +4864,14 @@ impl AuroraApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(14.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.accent)
                                     .child("ℹ 软件信息与版权声明"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.0))
                                     .text_color(p.muted)
                                     .child(format!("v{}", AUTHOR_INFO.version)),
                             ),
@@ -4860,14 +4904,14 @@ impl AuroraApp {
                             .gap(px(4.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(13.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.ink)
                                     .child(AUTHOR_INFO.license_name),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.5))
                                     .line_height(relative(1.6))
                                     .text_color(p.soft_ink)
                                     .child(AUTHOR_INFO.license_summary),
@@ -4883,21 +4927,21 @@ impl AuroraApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(14.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.accent)
                                     .child("☕ 支持作者"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.0))
                                     .text_color(p.muted)
                                     .child("Aurora 系列独立软件"),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(13.0))
                             .line_height(relative(1.6))
                             .text_color(p.soft_ink)
                             .child("创作不易，如果您觉得 AuroraPDF 对您的工作与学习有所帮助，欢迎考虑打赏支持作者继续完善 Aurora 系列工具。"),
@@ -4932,7 +4976,7 @@ impl AuroraApp {
             .flex()
             .justify_between()
             .gap(px(10.0))
-            .text_size(px(12.0))
+            .text_size(px(13.0))
             .child(div().flex_shrink_0().text_color(p.muted).child(key))
             .child(if let Some(target) = url {
                 div()
@@ -4974,7 +5018,7 @@ impl AuroraApp {
             .child(img(asset_path).size(px(160.0)).rounded(px(8.0)))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(12.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(p.soft_ink)
                     .child(caption),
@@ -5091,7 +5135,7 @@ impl Render for AuroraApp {
                     }
                 }),
             )
-            // Top 44px Unified Chrome
+            // Unified toolbar
             .child(self.render_top_chrome(window, cx))
             // Main Split Workspace
             .child(

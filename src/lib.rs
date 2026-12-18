@@ -38,7 +38,7 @@ pub fn run() {
                     title: Some("AuroraPDF".into()),
                     appears_transparent: cfg!(target_os = "macos"),
                     traffic_light_position: if cfg!(target_os = "macos") {
-                        Some(point(px(14.0), px(15.0)))
+                        Some(point(px(14.0), px(19.0)))
                     } else {
                         None
                     },

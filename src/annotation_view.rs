@@ -569,7 +569,7 @@ impl AuroraApp {
                     .when_some(self.annotation_message.clone(), |el, message| {
                         el.child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(13.0))
                                 .text_color(p.soft_ink)
                                 .child(message),
                         )
@@ -589,7 +589,7 @@ impl AuroraApp {
             .pl(px(8.0))
             .border_l_2()
             .border_color(p.line)
-            .text_size(px(12.0))
+            .text_size(px(13.0))
             .text_color(p.soft_ink)
             .child(excerpt)
     }
@@ -633,7 +633,7 @@ impl AuroraApp {
                             .items_center()
                             .justify_center()
                             .w(px(18.0))
-                            .h(px(24.0))
+                            .h(px(32.0))
                             .rounded(px(6.0))
                             .bg(if highlight_menu_open {
                                 p.soft_accent
@@ -722,7 +722,7 @@ impl AuroraApp {
             .is_some();
         div()
             .absolute()
-            .top(px(44.0))
+            .top(px(super::TOOLBAR_HEIGHT))
             .left(left)
             .w(px(width))
             .occlude()
@@ -741,7 +741,7 @@ impl AuroraApp {
                     div()
                         .px(px(8.0))
                         .py(px(3.0))
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .text_color(p.muted)
                         .child("请先选择文字"),
                 )
@@ -757,7 +757,7 @@ impl AuroraApp {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .text_size(px(12.0))
+                        .text_size(px(13.0))
                         .text_color(if enabled { p.ink } else { p.muted })
                         .child(
                             div()
@@ -819,7 +819,7 @@ impl AuroraApp {
                     .gap(px(4.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .text_color(p.soft_ink)
                             .child("高亮"),
                     )
@@ -868,7 +868,7 @@ impl AuroraApp {
             .gap(px(4.0))
             .border_1()
             .border_color(p.line)
-            .text_size(px(11.0))
+            .text_size(px(12.0))
             .text_color(if enabled { p.ink } else { p.muted })
             .when_some(swatch, |el, color| {
                 el.child(div().size(px(9.0)).rounded_full().bg(color))
@@ -926,7 +926,7 @@ impl AuroraApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.ink)
                                     .child("批注列表"),
@@ -938,7 +938,7 @@ impl AuroraApp {
                                         .py(px(1.0))
                                         .rounded(px(5.0))
                                         .bg(p.soft_accent)
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.accent)
                                         .child(if dirty {
@@ -959,7 +959,7 @@ impl AuroraApp {
                                     div()
                                         .max_w(px(160.0))
                                         .truncate()
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.5))
                                         .text_color(p.accent)
                                         .child(message),
                                 )
@@ -1012,14 +1012,14 @@ impl AuroraApp {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(14.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.ink)
                                     .child("暂无打开的文档"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(13.0))
                                     .text_color(p.soft_ink)
                                     .text_center()
                                     .child("打开 PDF 或 EPUB 文档后可查看与管理批注。"),
@@ -1045,14 +1045,14 @@ impl AuroraApp {
             .child(
                 div()
                     .truncate()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .text_color(p.soft_ink)
                     .child(doc.file_name().to_owned()),
             )
             .when_some(annotations.load_error.clone(), |el, error| {
                 el.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(13.0))
                         .text_color(p.soft_ink)
                         .child(format!("批注读取失败：{error}")),
                 )
@@ -1061,7 +1061,7 @@ impl AuroraApp {
                 el.child(
                     div()
                         .py(px(22.0))
-                        .text_size(px(13.0))
+                        .text_size(px(14.0))
                         .text_color(p.muted)
                         .child("选中文字后可通过顶部批注栏或右键菜单添加批注。"),
                 )
@@ -1109,7 +1109,7 @@ impl AuroraApp {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(6.0))
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(12.0))
                                                     .child(
                                                         div()
                                                             .size(px(8.0))
@@ -1189,7 +1189,7 @@ impl AuroraApp {
                                     .when_some(annotation.kind.note(), |el, note| {
                                         el.child(
                                             div()
-                                                .text_size(px(13.0))
+                                                .text_size(px(14.0))
                                                 .child(SharedString::from(note.to_owned())),
                                         )
                                     })

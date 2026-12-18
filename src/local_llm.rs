@@ -248,7 +248,9 @@ pub fn spawn_local_llm_stream(
     let body = build_local_chat_payload(&request);
     let req_id = request.request_id.clone();
 
-    tokio_runtime().spawn(async move {
+    // Dropping the GPUI receiver must also cancel a pending connect or response read.
+    let cancellation = tx.clone();
+    let stream = async move {
         let client = match Client::builder()
             .connect_timeout(Duration::from_secs(6))
             .build()
@@ -400,6 +402,9 @@ pub fn spawn_local_llm_stream(
             error: None,
             tokens_per_sec: Some(token_count as f64 / elapsed),
         });
+    };
+    tokio_runtime().spawn(async move {
+        smol::future::or(cancellation.closed(), stream).await;
     });
 
     rx
@@ -408,6 +413,75 @@ pub fn spawn_local_llm_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_reader_closes_a_pending_ollama_stream() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let request = LocalChatRequest {
+            request_id: "cancel".into(),
+            kind: "ollama".into(),
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            model: "test".into(),
+            messages: vec![],
+            system_prompt: None,
+        };
+        let rx = spawn_local_llm_stream(request);
+        let timeout = Duration::from_secs(5);
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < timeout =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("missing client connection: {e}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(timeout)).unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut length = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap().to_ascii_lowercase();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).unwrap();
+        reader
+            .get_mut()
+            .write_all(
+                concat!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+                    "{\"message\":{\"content\":\"first\"},\"done\":false}\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let first = smol::block_on(smol::future::or(
+            async { rx.recv().await.unwrap() },
+            async {
+                smol::Timer::after(timeout).await;
+                panic!("missing first chunk")
+            },
+        ));
+        assert_eq!(first.delta, "first");
+        drop(rx);
+        match reader.read(&mut [0]) {
+            Ok(0) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+            other => panic!("stream still open: {other:?}"),
+        }
+    }
 
     #[test]
     fn normalizes_base_url() {
