@@ -32,6 +32,7 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             cx.spawn(async move |cx| {
                 loop {
+                    crate::webview_manager::pump_linux_docked_webviews();
                     while gtk::events_pending() {
                         gtk::main_iteration_do(false);
                     }
@@ -84,6 +85,10 @@ pub fn run() {
 
             let main_window = cx
                 .open_window(options, |window, cx| {
+                    // Linux 上 GPUI 不会自动写 X11 `_NET_WM_NAME`；显式设置窗口
+                    // 标题，供 WebKitGTK 子 WebView 定位父窗口。
+                    #[cfg(target_os = "linux")]
+                    window.set_window_title(crate::webview_manager::MAIN_WINDOW_TITLE);
                     let app_view = cx.new(|cx| AuroraApp::new(window, cx));
                     let weak_app = app_view.downgrade();
                     window.on_window_should_close(cx, move |_, cx| {

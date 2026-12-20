@@ -837,6 +837,10 @@ impl AuroraApp {
     }
 
     fn select_provider(&mut self, provider: ProviderId, cx: &mut Context<Self>) {
+        // 防御：被隐藏的云端模型不可选中。
+        if !self.settings.is_provider_enabled(provider) {
+            return;
+        }
         self.settings.active_provider = provider;
         if !provider.is_cloud() {
             self.wry_manager.borrow_mut().hide_all();
@@ -1556,6 +1560,13 @@ impl AuroraApp {
 
     fn render_top_chrome(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
+        // Maximized windows fill the screen edge-to-edge, so drop the client-side
+        // corner radius to match native window behavior.
+        let window_radius = if window.is_maximized() {
+            px(0.0)
+        } else {
+            px(12.0)
+        };
         let custom_window_controls = cfg!(target_os = "windows")
             || matches!(window.window_decorations(), Decorations::Client { .. });
         let active_doc = self.active_doc();
@@ -1586,7 +1597,7 @@ impl AuroraApp {
             .border_b_1()
             .border_color(p.line)
             .when(!cfg!(target_os = "macos"), |el| {
-                el.rounded_tl(px(12.0)).rounded_tr(px(12.0))
+                el.rounded_tl(window_radius).rounded_tr(window_radius)
             })
             .when(!cfg!(target_os = "macos"), |el| {
                 el.on_mouse_down(
@@ -2231,6 +2242,11 @@ impl AuroraApp {
 
     fn render_pdf_viewer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette.clone();
+        let window_radius = if window.is_maximized() {
+            px(0.0)
+        } else {
+            px(12.0)
+        };
         let scale_factor = window.scale_factor();
         let sidebar_open = self.sidebar_open;
         let side_tab = self.pdf_side_tab;
@@ -2312,7 +2328,7 @@ impl AuroraApp {
                         .flex_shrink_0()
                         .h_full()
                         .bg(p.sidebar_bg)
-                        .when(!cfg!(target_os = "macos"), |el| el.rounded_bl(px(12.0)))
+                        .when(!cfg!(target_os = "macos"), |el| el.rounded_bl(window_radius))
                         .border_r_1()
                         .border_color(p.line)
                         .p(px(10.0))
@@ -3007,8 +3023,9 @@ impl AuroraApp {
             .child(label)
     }
 
-    fn render_epub_viewer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_epub_viewer(&mut self, maximized: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette.clone();
+        let window_radius = if maximized { px(0.0) } else { px(12.0) };
         let sidebar_open = self.sidebar_open;
         let paper = self.settings.epub_paper;
         let layout_mode = self.settings.epub_layout;
@@ -3085,7 +3102,7 @@ impl AuroraApp {
                         .flex_shrink_0()
                         .h_full()
                         .bg(p.sidebar_bg)
-                        .when(!cfg!(target_os = "macos"), |el| el.rounded_bl(px(12.0)))
+                        .when(!cfg!(target_os = "macos"), |el| el.rounded_bl(window_radius))
                         .border_r_1()
                         .border_color(p.line)
                         .p(px(10.0))
@@ -3497,9 +3514,11 @@ impl AuroraApp {
             .map(SharedString::from)
     }
 
-    fn render_ai_workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_ai_workspace(&mut self, maximized: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
+        let window_radius = if maximized { px(0.0) } else { px(12.0) };
         let active_provider = self.settings.active_provider;
+        let visible_providers = self.settings.visible_providers();
         let pill_font = self.effective_ui_font();
         let is_cloud = active_provider.is_cloud();
         let show_webview = is_cloud
@@ -3514,7 +3533,7 @@ impl AuroraApp {
             .h_full()
             .min_h_0()
             .bg(p.webview_bg)
-            .when(!cfg!(target_os = "macos"), |el| el.rounded_br(px(12.0)))
+            .when(!cfg!(target_os = "macos"), |el| el.rounded_br(window_radius))
             .flex()
             .flex_col()
             // Model bar
@@ -3538,7 +3557,7 @@ impl AuroraApp {
                             .items_center()
                             .gap(px(3.0))
                             .overflow_x_scroll()
-                            .children(ProviderId::ALL.into_iter().map(|provider| {
+                            .children(visible_providers.into_iter().map(|provider| {
                                 let active = active_provider == provider;
                                 div()
                                     .id(SharedString::from(format!("provider-{}", provider.as_str())))
@@ -3655,6 +3674,8 @@ impl AuroraApp {
                         manager: self.wry_manager.clone(),
                         active_provider,
                         visible: show_webview,
+                        background_color: p.webview_bg,
+                        bottom_right_radius: window_radius,
                     })
                     .when_some(wry_error, |el, err| {
                         el.child(
@@ -4829,8 +4850,9 @@ impl AuroraApp {
                                 let pid = item.id;
                                 let has_data = item.has_session_data;
                                 let label = item.label.clone();
+                                let enabled = self.settings.is_provider_enabled(pid);
                                 div()
-                                    .w(px(195.0))
+                                    .w(px(252.0))
                                     .px(px(9.0))
                                     .py(px(7.0))
                                     .rounded(px(9.0))
@@ -4843,6 +4865,7 @@ impl AuroraApp {
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_1()
                                             .items_center()
                                             .gap(px(6.0))
                                             .text_size(px(13.0))
@@ -4864,6 +4887,33 @@ impl AuroraApp {
                                         div()
                                             .flex()
                                             .gap(px(4.0))
+                                            .child(self.mini_btn(
+                                                SharedString::from(format!("toggle-{}", item.id_str)),
+                                                if enabled { "显示中" } else { "已隐藏" },
+                                                !enabled,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.settings.set_provider_enabled(
+                                                        pid,
+                                                        !this.settings.is_provider_enabled(pid),
+                                                    );
+                                                    // 若当前选中的是被隐藏的模型，回退到首个可见项。
+                                                    if !this
+                                                        .settings
+                                                        .is_provider_enabled(this.settings.active_provider)
+                                                    {
+                                                        this.settings.active_provider = this
+                                                            .settings
+                                                            .visible_providers()
+                                                            .into_iter()
+                                                            .next()
+                                                            .unwrap_or(ProviderId::Local);
+                                                        if !this.settings.active_provider.is_cloud() {
+                                                            this.wry_manager.borrow_mut().hide_all();
+                                                        }
+                                                    }
+                                                    this.apply_settings_change(cx);
+                                                }),
+                                            ))
                                             .child(self.mini_btn(
                                                 SharedString::from(format!("login-{}", item.id_str)),
                                                 "登录",
@@ -5398,6 +5448,7 @@ impl AuroraApp {
 impl Render for AuroraApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette.clone();
+        let maximized = window.is_maximized();
         let active_doc_kind = self.active_doc().map(|d| d.is_pdf());
         let entity_for_split = cx.entity().clone();
         let entity_for_zoom_wheel = cx.entity().clone();
@@ -5408,7 +5459,7 @@ impl Render for AuroraApp {
 
         let left_stage: AnyElement = match active_doc_kind {
             Some(true) => self.render_pdf_viewer(window, cx),
-            Some(false) => self.render_epub_viewer(cx),
+            Some(false) => self.render_epub_viewer(maximized, cx),
             None => self.render_empty_reader_stage(cx).into_any_element(),
         };
 
@@ -5416,7 +5467,7 @@ impl Render for AuroraApp {
         let right_panel: Option<AnyElement> = if self.annotation_list_open {
             Some(self.render_annotations_panel(cx))
         } else if !self.settings.hide_ai_panel {
-            Some(self.render_ai_workspace(cx).into_any_element())
+            Some(self.render_ai_workspace(maximized, cx).into_any_element())
         } else {
             None
         };
@@ -5435,7 +5486,7 @@ impl Render for AuroraApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(!cfg!(target_os = "macos"), |el| el.rounded(px(12.0)))
+            .when(!cfg!(target_os = "macos"), |el| el.rounded(if maximized { px(0.0) } else { px(12.0) }))
             .bg(p.canvas_bg)
             .text_color(p.ink)
             .when_some(ui_font, |el, font| el.font_family(font))

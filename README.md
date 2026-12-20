@@ -239,10 +239,12 @@ cat <<'EOF' > AppDir/usr/share/applications/aurora-pdf.desktop
 [Desktop Entry]
 Type=Application
 Name=AuroraPDF
-Exec=aurora-pdf
+Exec=env -u WAYLAND_DISPLAY GDK_BACKEND=x11 XDG_SESSION_TYPE=x11 aurora-pdf %F
 Icon=aurora-pdf
+Terminal=false
 Categories=Office;Viewer;
 MimeType=application/pdf;application/epub+zip;
+StartupWMClass=aurora-pdf
 EOF
 
 linuxdeploy --appdir AppDir --output appimage

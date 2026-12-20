@@ -202,6 +202,11 @@ pub struct ContextCommand {
     pub is_default: bool,
 }
 
+/// serde 默认值：默认启用全部云端模型，保证旧配置文件平滑升级。
+fn default_enabled_providers() -> Vec<ProviderId> {
+    ProviderId::CLOUD.to_vec()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -218,6 +223,9 @@ pub struct AppSettings {
     pub active_provider: ProviderId,
     #[serde(default)]
     pub hide_ai_panel: bool,
+    /// 右侧 LLM 面板中显示的云端模型。旧配置缺字段时默认全部开启。
+    #[serde(default = "default_enabled_providers")]
+    pub enabled_providers: Vec<ProviderId>,
     pub context_commands: Vec<ContextCommand>,
     pub local_kind: LocalEndpointKind,
     pub local_base_url: String,
@@ -299,6 +307,7 @@ impl Default for AppSettings {
             epub_layout: EpubLayoutMode::Flow,
             active_provider: ProviderId::Deepseek,
             hide_ai_panel: false,
+            enabled_providers: default_enabled_providers(),
             context_commands: default_context_commands(),
             local_kind: LocalEndpointKind::Ollama,
             local_base_url: "http://127.0.0.1:11434".into(),
@@ -306,6 +315,37 @@ impl Default for AppSettings {
             local_system_prompt:
                 "你是 AuroraPDF 内置研读助手。请结合用户框选文本或截图，用清晰、有条理的中文回答。"
                     .into(),
+        }
+    }
+}
+
+impl AppSettings {
+    /// 本地 LLM 始终可用；云端模型受 enabled_providers 控制。
+    pub fn is_provider_enabled(&self, provider: ProviderId) -> bool {
+        if !provider.is_cloud() {
+            return true;
+        }
+        self.enabled_providers.contains(&provider)
+    }
+
+    /// 按固定的 ALL 顺序返回应在面板中显示的 provider。
+    pub fn visible_providers(&self) -> Vec<ProviderId> {
+        ProviderId::ALL
+            .into_iter()
+            .filter(|p| self.is_provider_enabled(*p))
+            .collect()
+    }
+
+    /// 切换某个云端模型的启用状态。
+    pub fn set_provider_enabled(&mut self, provider: ProviderId, enabled: bool) {
+        if !provider.is_cloud() {
+            return;
+        }
+        let existed = self.enabled_providers.contains(&provider);
+        if enabled && !existed {
+            self.enabled_providers.push(provider);
+        } else if !enabled && existed {
+            self.enabled_providers.retain(|p| *p != provider);
         }
     }
 }
@@ -485,6 +525,14 @@ pub fn load_settings() -> AppSettings {
     parsed.ui_scale = parsed.ui_scale.clamp(0.85, 1.25);
     parsed.epub_font_size = parsed.epub_font_size.clamp(12.0, 28.0);
     parsed.epub_line_height = parsed.epub_line_height.clamp(1.3, 2.3);
+    // active_provider 若指向被禁用的云端模型，回退到第一个可见项。
+    if !parsed.is_provider_enabled(parsed.active_provider) {
+        parsed.active_provider = parsed
+            .visible_providers()
+            .into_iter()
+            .next()
+            .unwrap_or(ProviderId::Local);
+    }
     parsed
 }
 
@@ -537,13 +585,37 @@ mod tests {
         settings.theme = ThemeId::Purple;
         settings.epub_font_size = 19.0;
         settings.hide_ai_panel = true;
+        settings.set_provider_enabled(ProviderId::Doubao, false);
         let json = serde_json::to_string(&settings).unwrap();
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, settings);
+        assert!(!back.is_provider_enabled(ProviderId::Doubao));
+        assert!(back.is_provider_enabled(ProviderId::Deepseek));
+        assert!(back.is_provider_enabled(ProviderId::Local));
+        assert_eq!(back.visible_providers().len(), 4);
 
         let mut previous_settings = serde_json::to_value(&settings).unwrap();
         previous_settings.as_object_mut().unwrap().remove("hideAiPanel");
+        previous_settings
+            .as_object_mut()
+            .unwrap()
+            .remove("enabledProviders");
         let back: AppSettings = serde_json::from_value(previous_settings).unwrap();
         assert!(!back.hide_ai_panel);
+        // 旧配置缺字段时默认全部云端模型开启。
+        assert_eq!(back.enabled_providers, ProviderId::CLOUD.to_vec());
+        assert!(back.is_provider_enabled(ProviderId::Doubao));
+    }
+
+    #[test]
+    fn toggling_provider_enabled_never_disables_local() {
+        let mut settings = AppSettings::default();
+        settings.set_provider_enabled(ProviderId::Local, false);
+        assert!(settings.is_provider_enabled(ProviderId::Local));
+        for provider in ProviderId::CLOUD {
+            settings.set_provider_enabled(provider, false);
+        }
+        assert!(settings.visible_providers().contains(&ProviderId::Local));
+        assert_eq!(settings.visible_providers().len(), 1);
     }
 }

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=AuroraPDF
+GenericName=PDF & EPUB Reader
+Comment=AI-powered PDF & EPUB reader
+Exec=env -u WAYLAND_DISPLAY GDK_BACKEND=x11 XDG_SESSION_TYPE=x11 aurora-pdf %F
+Icon=aurora-pdf
+Terminal=false
+StartupNotify=true
+StartupWMClass=aurora-pdf
+Categories=Office;Viewer;
+MimeType=application/pdf;application/epub+zip;
+Keywords=pdf;epub;reader;document;

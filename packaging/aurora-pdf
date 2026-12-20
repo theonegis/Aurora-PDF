@@ -1,0 +1,21 @@
+#!/bin/sh
+# AuroraPDF launcher.
+#
+# wry 0.55 (WebKitGTK) only supports X11 child webviews, while GPUI 0.2.2
+# reports a Wayland raw window handle when WAYLAND_DISPLAY is set. Forcing the
+# X11 backend (XWayland on Wayland desktops) makes both sides agree on an Xlib
+# window handle, which the app resolves at runtime via _NET_CLIENT_LIST.
+unset WAYLAND_DISPLAY
+GDK_BACKEND=x11
+XDG_SESSION_TYPE=x11
+export GDK_BACKEND XDG_SESSION_TYPE
+
+# WebKitGTK's web process can hang initializing EGL when there is no usable
+# DRM render node (VM/headless/llvmpipe sessions). Mesa's software renderer
+# avoids that; on machines with a real GPU we leave the driver untouched.
+if [ ! -d /dev/dri ] || ! ls /dev/dri/renderD* >/dev/null 2>&1; then
+    LIBGL_ALWAYS_SOFTWARE=1
+    export LIBGL_ALWAYS_SOFTWARE
+fi
+
+exec /usr/bin/aurora-pdf-bin "$@"
