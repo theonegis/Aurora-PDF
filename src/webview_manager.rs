@@ -14,7 +14,7 @@ use gpui::{
     Rgba, SharedString, Size, Style, Styled, Task, Window, WindowBounds, WindowHandle, WindowKind,
     WindowOptions,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
@@ -40,9 +40,11 @@ use wry::{
     BackgroundThrottlingPolicy, NewWindowResponse, PageLoadEvent, WebContext, WebView,
     WebViewBuilder,
 };
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CLOUD_PROVIDERS: [(&str, &str, &str); 4] = [
     ("doubao", "豆包", "https://www.doubao.com/chat"),
@@ -68,7 +70,386 @@ pub struct ProviderSessionInfo {
     pub url: String,
     pub profile_path: String,
     pub has_session_data: bool,
+    pub logged_in: bool,
     pub active_loaded: bool,
+}
+
+const AUTH_STATE_FILE_NAME: &str = "aurora-auth.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedAuthState {
+    logged_in: bool,
+    expires_at_unix: Option<i64>,
+    checked_at_unix: i64,
+}
+
+impl PersistedAuthState {
+    fn is_valid_at(&self, now_unix: i64) -> bool {
+        self.logged_in
+            && self
+                .expires_at_unix
+                .map(|exp| exp > now_unix)
+                .unwrap_or(true)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CookieSnapshot {
+    domain: String,
+    name: String,
+    value: String,
+    expires_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuthCookieEval {
+    Authenticated { expires_at_unix: Option<i64> },
+    Expired,
+    None,
+}
+
+#[derive(Debug, Clone)]
+struct PageProbeSnapshot {
+    url: String,
+    storage_auth: bool,
+    #[allow(dead_code)]
+    received_at_unix: i64,
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn auth_state_path(provider: ProviderId) -> Result<PathBuf, String> {
+    Ok(provider_profile_dir(provider.as_str())?.join(AUTH_STATE_FILE_NAME))
+}
+
+fn load_persisted_auth_state(provider: ProviderId) -> Option<PersistedAuthState> {
+    let dir = app_data_dir().join("profiles").join(provider.as_str());
+    let path = dir.join(AUTH_STATE_FILE_NAME);
+    let content = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+fn save_persisted_auth_state(provider: ProviderId, state: &PersistedAuthState) {
+    if let Ok(path) = auth_state_path(provider) {
+        if let Ok(json) = serde_json::to_string_pretty(state) {
+            let _ = fs::write(path, json);
+        }
+    }
+}
+
+fn remove_persisted_auth_state(provider: ProviderId) {
+    let path = app_data_dir()
+        .join("profiles")
+        .join(provider.as_str())
+        .join(AUTH_STATE_FILE_NAME);
+    let _ = fs::remove_file(path);
+}
+
+fn parse_netscape_cookies_file(content: &str) -> Vec<CookieSnapshot> {
+    let mut out = Vec::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line = if let Some(rest) = trimmed.strip_prefix("#HttpOnly_") {
+            rest
+        } else if trimmed.starts_with('#') {
+            continue;
+        } else {
+            trimmed
+        };
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let domain = cols[0].trim().trim_start_matches('.').to_ascii_lowercase();
+        let name = cols[5].trim().to_string();
+        if domain.is_empty() || name.is_empty() {
+            continue;
+        }
+        let value = cols[6].to_string();
+        let expires_unix = match cols[4].trim().parse::<i64>().ok() {
+            Some(0) | None => None,
+            Some(ts) => Some(ts),
+        };
+        out.push(CookieSnapshot {
+            domain,
+            name,
+            value,
+            expires_unix,
+        });
+    }
+    out
+}
+
+fn domain_matches(cookie_domain: &str, allowed: &[&str]) -> bool {
+    let normalized = cookie_domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    allowed
+        .iter()
+        .any(|base| normalized == *base || normalized.ends_with(&format!(".{base}")))
+}
+
+fn is_auth_cookie_name(provider: ProviderId, name: &str) -> bool {
+    match provider {
+        ProviderId::Chatgpt => {
+            name == "__Secure-next-auth.session-token"
+                || name.starts_with("__Secure-next-auth.session-token.")
+                || name == "next-auth.session-token"
+                || name.starts_with("next-auth.session-token.")
+                || name == "__Host-next-auth.session-token"
+                || name.starts_with("__Host-next-auth.session-token.")
+        }
+        ProviderId::Gemini => matches!(
+            name,
+            "__Secure-1PSID"
+                | "__Secure-3PSID"
+                | "SAPISID"
+                | "__Secure-1PAPISID"
+                | "__Secure-3PAPISID"
+                | "SID"
+        ),
+        ProviderId::Doubao => matches!(
+            name,
+            "sessionid" | "sessionid_ss" | "sid_tt" | "sid_guard" | "uid_tt" | "uid_tt_ss"
+        ),
+        ProviderId::Deepseek => matches!(name, "ds_session_id" | "deepseek_session" | "userToken"),
+        ProviderId::Local => false,
+    }
+}
+
+fn provider_cookie_domains(provider: ProviderId) -> &'static [&'static str] {
+    match provider {
+        ProviderId::Chatgpt => &["chatgpt.com", "openai.com"],
+        ProviderId::Gemini => &["google.com", "gemini.google.com"],
+        ProviderId::Doubao => &["doubao.com"],
+        ProviderId::Deepseek => &["deepseek.com"],
+        ProviderId::Local => &[],
+    }
+}
+
+fn evaluate_provider_cookies(
+    provider: ProviderId,
+    cookies: &[CookieSnapshot],
+    now_unix: i64,
+) -> AuthCookieEval {
+    if !provider.is_cloud() {
+        return AuthCookieEval::None;
+    }
+    let domains = provider_cookie_domains(provider);
+    let mut saw_expired = false;
+    let mut valid_count = 0usize;
+    let mut max_valid_expiry: Option<i64> = None;
+
+    for cookie in cookies {
+        if !domain_matches(&cookie.domain, domains) {
+            continue;
+        }
+        if !is_auth_cookie_name(provider, &cookie.name) {
+            continue;
+        }
+        if cookie.value.trim().is_empty() {
+            continue;
+        }
+        match cookie.expires_unix {
+            Some(exp) if exp <= now_unix => {
+                saw_expired = true;
+            }
+            Some(exp) => {
+                valid_count += 1;
+                max_valid_expiry = Some(max_valid_expiry.map_or(exp, |cur| cur.max(exp)));
+            }
+            None => {
+                valid_count += 1;
+            }
+        }
+    }
+
+    if valid_count > 0 {
+        AuthCookieEval::Authenticated {
+            expires_at_unix: max_valid_expiry,
+        }
+    } else if saw_expired {
+        AuthCookieEval::Expired
+    } else {
+        AuthCookieEval::None
+    }
+}
+
+fn is_login_url(_provider: ProviderId, url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let without_scheme = lower
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&lower);
+    let without_query = without_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let (host, path) = match without_query.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (without_query, String::new()),
+    };
+    let host_only = host.split(':').next().unwrap_or(host);
+    if matches!(
+        host_only,
+        "accounts.google.com" | "auth.openai.com" | "auth0.openai.com"
+    ) {
+        return true;
+    }
+    path.contains("/auth/login") || path.contains("/sign_in") || path.contains("/login")
+}
+
+fn build_auth_probe_script(provider: ProviderId) -> String {
+    let provider_json = serde_json::to_string(provider.as_str()).unwrap_or_else(|_| "\"\"".to_string());
+    let check_deepseek_storage = provider == ProviderId::Deepseek;
+    format!(
+        r#"(function() {{
+  try {{
+    var storageAuth = false;
+    if ({check_deepseek_storage}) {{
+      var raw = window.localStorage ? window.localStorage.getItem('userToken') : null;
+      if (raw && raw !== 'null' && raw !== 'undefined') {{
+        var trimmed = String(raw).trim();
+        if (trimmed.length > 0) {{
+          try {{
+            var parsed = JSON.parse(trimmed);
+            if (typeof parsed === 'string') storageAuth = parsed.trim().length > 0;
+            else if (parsed && typeof parsed === 'object') {{
+              var val = parsed.value;
+              storageAuth = typeof val === 'string' && val.trim().length > 0;
+            }} else {{
+              storageAuth = Boolean(parsed);
+            }}
+          }} catch (_) {{
+            storageAuth = true;
+          }}
+        }}
+      }}
+    }}
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {{
+      window.ipc.postMessage(JSON.stringify({{
+        kind: 'aurora-auth-probe',
+        provider: {provider_json},
+        url: String(window.location.href || ''),
+        storageAuth: storageAuth
+      }}));
+    }}
+  }} catch (_) {{}}
+}})();"#
+    )
+}
+
+fn evaluate_live_auth(
+    provider: ProviderId,
+    cookies: &[CookieSnapshot],
+    probe: Option<&PageProbeSnapshot>,
+    now_unix: i64,
+) -> PersistedAuthState {
+    if let Some(p) = probe {
+        if is_login_url(provider, &p.url) {
+            return PersistedAuthState {
+                logged_in: false,
+                expires_at_unix: None,
+                checked_at_unix: now_unix,
+            };
+        }
+    }
+
+    match evaluate_provider_cookies(provider, cookies, now_unix) {
+        AuthCookieEval::Authenticated { expires_at_unix } => PersistedAuthState {
+            logged_in: true,
+            expires_at_unix,
+            checked_at_unix: now_unix,
+        },
+        AuthCookieEval::Expired => PersistedAuthState {
+            logged_in: false,
+            expires_at_unix: None,
+            checked_at_unix: now_unix,
+        },
+        AuthCookieEval::None => {
+            let storage_auth =
+                provider == ProviderId::Deepseek && probe.map(|p| p.storage_auth).unwrap_or(false);
+            PersistedAuthState {
+                logged_in: storage_auth,
+                expires_at_unix: None,
+                checked_at_unix: now_unix,
+            }
+        }
+    }
+}
+
+fn snapshot_from_wry_cookie(c: wry::cookie::Cookie<'static>) -> CookieSnapshot {
+    CookieSnapshot {
+        domain: c
+            .domain()
+            .unwrap_or_default()
+            .trim_start_matches('.')
+            .to_ascii_lowercase(),
+        name: c.name().to_string(),
+        value: c.value().to_string(),
+        expires_unix: c.expires_datetime().map(|dt| dt.unix_timestamp()),
+    }
+}
+
+fn inspect_webview_auth(
+    provider: ProviderId,
+    wv: &ManagedWebView,
+    probe: Option<&PageProbeSnapshot>,
+) -> PersistedAuthState {
+    let now_unix = now_unix_secs();
+    let cookies = wv
+        .cookies()
+        .or_else(|_| wv.cookies_for_url(provider.url()))
+        .unwrap_or_default()
+        .into_iter()
+        .map(snapshot_from_wry_cookie)
+        .collect::<Vec<_>>();
+    evaluate_live_auth(provider, &cookies, probe, now_unix)
+}
+
+fn make_auth_ipc_handler(
+    provider: ProviderId,
+    page_probes: Arc<Mutex<HashMap<ProviderId, PageProbeSnapshot>>>,
+    auth_revision: Arc<AtomicU64>,
+) -> Box<dyn Fn(wry::http::Request<String>) + 'static> {
+    Box::new(move |req: wry::http::Request<String>| {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(req.body()) else {
+            return;
+        };
+        if value.get("kind").and_then(|v| v.as_str()) != Some("aurora-auth-probe") {
+            return;
+        }
+        let url = value
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let storage_auth = value
+            .get("storageAuth")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if let Ok(mut guard) = page_probes.lock() {
+            guard.insert(
+                provider,
+                PageProbeSnapshot {
+                    url,
+                    storage_auth,
+                    received_at_unix: now_unix_secs(),
+                },
+            );
+        }
+        auth_revision.fetch_add(1, Ordering::Release);
+    })
 }
 
 /// Looks up the default URL for a supported cloud LLM provider.
@@ -95,9 +476,27 @@ pub fn provider_profile_dir(provider_id: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn compute_aligned_logical_rect(
+    origin_x: i32,
+    origin_y: i32,
+    w: i32,
+    h: i32,
+    scale: f32,
+) -> (i32, i32, i32, i32) {
+    let scale = scale.max(1.0);
+    let x2 = origin_x + w;
+    let y2 = origin_y + h;
+    let lx = (origin_x as f32 / scale).round() as i32;
+    let ly = (origin_y as f32 / scale).round() as i32;
+    let lw = ((x2 as f32 / scale).round() as i32 - lx).max(20);
+    let lh = ((y2 as f32 / scale).round() as i32 - ly).max(20);
+    (lx, ly, lw, lh)
+}
+
 /// Locate a GPUI X11 toplevel by PID + `_NET_WM_NAME` (set via
-/// `Window::set_window_title`). Falls back to the first window owned by this
-/// process when the window manager does not expose names.
+/// `Window::set_window_title`). Falls back to the first non-transient window
+/// owned by this process when the window manager does not expose names.
 #[cfg(target_os = "linux")]
 fn find_x11_window_id(title: &str) -> Option<u64> {
     use x11rb::connection::Connection as _;
@@ -126,7 +525,19 @@ fn find_x11_window_id(title: &str) -> Option<u64> {
         if prop.value32().and_then(|mut v| v.next()) != Some(pid) {
             return None;
         }
-        if fallback.is_none() {
+        let is_transient = conn
+            .get_property(
+                false,
+                window,
+                xproto::AtomEnum::WM_TRANSIENT_FOR,
+                xproto::AtomEnum::WINDOW,
+                0,
+                1,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|r| r.value32().and_then(|mut v| v.next()).is_some());
+        if !is_transient && fallback.is_none() {
             *fallback = Some(window as u64);
         }
         if let Some(name) = conn
@@ -134,7 +545,23 @@ fn find_x11_window_id(title: &str) -> Option<u64> {
             .ok()
             .and_then(|cookie| cookie.reply().ok())
         {
-            if String::from_utf8_lossy(&name.value) == title {
+            if !name.value.is_empty() && String::from_utf8_lossy(&name.value) == title {
+                return Some(window as u64);
+            }
+        }
+        if let Some(name) = conn
+            .get_property(
+                false,
+                window,
+                xproto::AtomEnum::WM_NAME,
+                xproto::AtomEnum::STRING,
+                0,
+                1024,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        {
+            if !name.value.is_empty() && String::from_utf8_lossy(&name.value) == title {
                 return Some(window as u64);
             }
         }
@@ -218,6 +645,7 @@ mod x11_dock {
     use gtk::glib::translate::ToGlibPtr;
     use gtk::prelude::*;
     use x11rb::connection::Connection as _;
+    use x11rb::properties::{WmSizeHints, WmSizeHintsSpecification};
     use x11rb::protocol::xproto::{self, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, MapState};
     use x11rb::protocol::Event;
     use x11rb::rust_connection::RustConnection;
@@ -372,6 +800,17 @@ mod x11_dock {
             }
         }
 
+        fn apply_position_hints(&self, x_phys: i32, y_phys: i32, w_phys: i32, h_phys: i32) {
+            if self.child_xid == 0 {
+                return;
+            }
+            let mut hints = WmSizeHints::new();
+            hints.position = Some((WmSizeHintsSpecification::UserSpecified, x_phys, y_phys));
+            hints.size = Some((WmSizeHintsSpecification::UserSpecified, w_phys, h_phys));
+            let _ = hints.set_normal_hints(&self.conn, self.child_xid);
+            let _ = self.conn.flush();
+        }
+
         fn compute_gtk_screen_rect(&self) -> Option<(i32, i32, i32, i32)> {
             let (rel_x, rel_y, w, h) = self.last_rel_phys_rect?;
             let reply = self
@@ -380,12 +819,10 @@ mod x11_dock {
                 .ok()?
                 .reply()
                 .ok()?;
-            let gtk_scale = self.gtk_window.scale_factor().max(1);
-            let gtk_x = (reply.dst_x as i32 + rel_x) / gtk_scale;
-            let gtk_y = (reply.dst_y as i32 + rel_y) / gtk_scale;
-            let gtk_w = (w / gtk_scale).max(20);
-            let gtk_h = (h / gtk_scale).max(20);
-            Some((gtk_x, gtk_y, gtk_w, gtk_h))
+            let phys_x1 = reply.dst_x as i32 + rel_x;
+            let phys_y1 = reply.dst_y as i32 + rel_y;
+            let scale = self.gtk_window.scale_factor().max(1) as f32;
+            Some(compute_aligned_logical_rect(phys_x1, phys_y1, w, h, scale))
         }
 
         fn move_resize_gtk(&mut self, rect: (i32, i32, i32, i32), map_now: bool) {
@@ -393,8 +830,18 @@ mod x11_dock {
             let changed = self.last_screen_rect != Some(rect);
             if map_now {
                 self.apply_no_shadow_hints();
+                let gtk_scale = self.gtk_window.scale_factor().max(1);
+                self.apply_position_hints(
+                    x * gtk_scale,
+                    y * gtk_scale,
+                    w * gtk_scale,
+                    h * gtk_scale,
+                );
                 self.gtk_window.move_(x, y);
                 self.gtk_window.resize(w, h);
+                if let Some(gdk_win) = self.gtk_window.window() {
+                    gdk_win.move_resize(x, y, w, h);
+                }
                 self.apply_corner_shape(w, h);
                 self.gtk_window.show_all();
                 // 映射到 X11 后再次强制对齐与写入无阴影属性，避免窗口管理器覆盖。
@@ -447,14 +894,11 @@ mod x11_dock {
             if self.closed {
                 return;
             }
-            let mut needs_reposition = false;
             let mut visibility_changed = false;
 
             while let Ok(Some(ev)) = self.conn.poll_for_event() {
                 match ev {
-                    Event::ConfigureNotify(e) if e.window == self.parent_xid => {
-                        needs_reposition = true;
-                    }
+                    Event::ConfigureNotify(e) if e.window == self.parent_xid => {}
                     Event::UnmapNotify(e) if e.window == self.parent_xid => {
                         if self.parent_visible {
                             self.parent_visible = false;
@@ -472,7 +916,6 @@ mod x11_dock {
                             self.parent_visible = visible;
                             visibility_changed = true;
                         }
-                        needs_reposition = true;
                     }
                     Event::PropertyNotify(e)
                         if e.window == self.parent_xid && e.atom == self.wm_state_atom =>
@@ -486,9 +929,6 @@ mod x11_dock {
                         if self.parent_visible != visible {
                             self.parent_visible = visible;
                             visibility_changed = true;
-                            if visible {
-                                needs_reposition = true;
-                            }
                         }
                     }
                     Event::DestroyNotify(e) if e.window == self.parent_xid => {
@@ -503,7 +943,9 @@ mod x11_dock {
 
             if visibility_changed {
                 self.apply_visibility();
-            } else if needs_reposition && self.desired_visible && self.parent_visible {
+            } else if self.desired_visible && self.parent_visible && !self.closed {
+                // 部分 reparenting WM 拖动外框时不会持续向客户端发送合成 ConfigureNotify；
+                // move_resize_gtk 内部会按 last_screen_rect 短路，坐标未变时零开销。
                 if let Some(rect) = self.compute_gtk_screen_rect() {
                     self.move_resize_gtk(rect, false);
                 }
@@ -595,6 +1037,8 @@ mod x11_dock {
         scale_factor: f32,
         web_context: &mut WebContext,
         page_ready: Option<Arc<AtomicBool>>,
+        auth_probe_pending: Option<Arc<AtomicBool>>,
+        ipc_handler: Option<Box<dyn Fn(wry::http::Request<String>) + 'static>>,
     ) -> Result<(WebView, Rc<RefCell<X11DockState>>), String> {
         let raw_url = provider_url(provider.as_str())
             .ok_or_else(|| format!("未知的模型平台：{}", provider.as_str()))?;
@@ -627,6 +1071,7 @@ mod x11_dock {
         gtk_window.set_skip_pager_hint(true);
         gtk_window.set_type_hint(gdk::WindowTypeHint::Utility);
         gtk_window.set_position(gtk::WindowPosition::None);
+        gtk_window.set_gravity(gdk::Gravity::NorthWest);
         gtk_window.set_accept_focus(true);
         gtk_window.set_focus_on_map(false);
         gtk_window.set_resizable(true);
@@ -651,8 +1096,11 @@ mod x11_dock {
         let init_h = (f32::from(initial_bounds.size.height) * scale_factor)
             .round()
             .max(20.0) as i32;
-        let gtk_scale = gtk_window.scale_factor().max(1);
-        gtk_window.set_default_size((init_w / gtk_scale).max(20), (init_h / gtk_scale).max(20));
+        let gtk_scale = gtk_window.scale_factor().max(1) as f32;
+        gtk_window.set_default_size(
+            ((init_w as f32 / gtk_scale).round() as i32).max(20),
+            ((init_h as f32 / gtk_scale).round() as i32).max(20),
+        );
 
         let mut builder = WebViewBuilder::new_with_web_context(web_context)
             .with_url(raw_url)
@@ -663,12 +1111,20 @@ mod x11_dock {
             .with_visible(true)
             .with_new_window_req_handler(|_, _| NewWindowResponse::Allow);
 
-        if let Some(page_ready) = page_ready {
+        if page_ready.is_some() || auth_probe_pending.is_some() {
             builder = builder.with_on_page_load_handler(move |event, _| {
                 if matches!(event, PageLoadEvent::Finished) {
-                    page_ready.store(true, Ordering::Release);
+                    if let Some(flag) = &page_ready {
+                        flag.store(true, Ordering::Release);
+                    }
+                    if let Some(probe) = &auth_probe_pending {
+                        probe.store(true, Ordering::Release);
+                    }
                 }
             });
+        }
+        if let Some(handler) = ipc_handler {
+            builder = builder.with_ipc_handler(handler);
         }
 
         let wv = builder
@@ -1032,6 +1488,8 @@ mod win32_dock {
         initial_bg: (u8, u8, u8, u8),
         web_context: &mut WebContext,
         page_ready: Option<Arc<AtomicBool>>,
+        auth_probe_pending: Option<Arc<AtomicBool>>,
+        ipc_handler: Option<Box<dyn Fn(wry::http::Request<String>) + 'static>>,
     ) -> Result<(WebView, Rc<RefCell<Win32DockState>>), String> {
         let raw_url = provider_url(provider.as_str())
             .ok_or_else(|| format!("未知的模型平台：{}", provider.as_str()))?;
@@ -1088,12 +1546,20 @@ mod win32_dock {
             .with_visible(true)
             .with_new_window_req_handler(|_, _| NewWindowResponse::Allow);
 
-        if let Some(page_ready) = page_ready {
+        if page_ready.is_some() || auth_probe_pending.is_some() {
             builder = builder.with_on_page_load_handler(move |event, _| {
                 if matches!(event, PageLoadEvent::Finished) {
-                    page_ready.store(true, Ordering::Release);
+                    if let Some(flag) = &page_ready {
+                        flag.store(true, Ordering::Release);
+                    }
+                    if let Some(probe) = &auth_probe_pending {
+                        probe.store(true, Ordering::Release);
+                    }
                 }
             });
+        }
+        if let Some(handler) = ipc_handler {
+            builder = builder.with_ipc_handler(handler);
         }
 
         let host_handle = Win32HostHandle(host_hwnd);
@@ -1151,6 +1617,14 @@ impl ManagedWebView {
         self.webview.evaluate_script(script)
     }
 
+    pub fn cookies_for_url(&self, url: &str) -> Result<Vec<wry::cookie::Cookie<'static>>, wry::Error> {
+        self.webview.cookies_for_url(url)
+    }
+
+    pub fn cookies(&self) -> Result<Vec<wry::cookie::Cookie<'static>>, wry::Error> {
+        self.webview.cookies()
+    }
+
     pub fn set_visible(&self, visible: bool) -> Result<(), wry::Error> {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
@@ -1204,6 +1678,8 @@ fn build_managed_webview(
     initial_bg: (u8, u8, u8, u8),
     web_context: &mut WebContext,
     page_ready: Option<Arc<AtomicBool>>,
+    auth_probe_pending: Option<Arc<AtomicBool>>,
+    ipc_handler: Option<Box<dyn Fn(wry::http::Request<String>) + 'static>>,
 ) -> Result<ManagedWebView, String> {
     #[cfg(target_os = "linux")]
     {
@@ -1215,6 +1691,8 @@ fn build_managed_webview(
             window.scale_factor(),
             web_context,
             page_ready,
+            auth_probe_pending,
+            ipc_handler,
         )?;
         Ok(ManagedWebView { webview, dock })
     }
@@ -1228,6 +1706,8 @@ fn build_managed_webview(
             initial_bg,
             web_context,
             page_ready,
+            auth_probe_pending,
+            ipc_handler,
         )?;
         Ok(ManagedWebView { webview, dock })
     }
@@ -1250,12 +1730,20 @@ fn build_managed_webview(
             .with_visible(start_visible)
             .with_new_window_req_handler(|_, _| NewWindowResponse::Allow);
 
-        if let Some(page_ready) = page_ready {
+        if page_ready.is_some() || auth_probe_pending.is_some() {
             builder = builder.with_on_page_load_handler(move |event, _| {
                 if matches!(event, PageLoadEvent::Finished) {
-                    page_ready.store(true, Ordering::Release);
+                    if let Some(flag) = &page_ready {
+                        flag.store(true, Ordering::Release);
+                    }
+                    if let Some(probe) = &auth_probe_pending {
+                        probe.store(true, Ordering::Release);
+                    }
                 }
             });
+        }
+        if let Some(handler) = ipc_handler {
+            builder = builder.with_ipc_handler(handler);
         }
 
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -1276,12 +1764,21 @@ pub struct WryProviderManager {
     contexts: HashMap<ProviderId, WebContext>,
     /// 页面加载完成信号：Linux/Windows 下 WebView 窗口初始隐藏，页面就绪后才展示。
     page_ready: HashMap<ProviderId, Arc<AtomicBool>>,
+    /// 页面加载完成后置位，由异步任务在 RefCell 借用外安全执行登录态探测。
+    auth_probe_pending: HashMap<ProviderId, Arc<AtomicBool>>,
     /// 避免在等待首屏加载期间重复生成轮询任务。
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     ready_watch_tasks: HashMap<ProviderId, Task<()>>,
     /// WebView 创建时间，用于页面就绪信号的超时兜底。
     created_at: HashMap<ProviderId, Instant>,
     login_windows: HashMap<ProviderId, WindowHandle<ProviderLoginWindowView>>,
+    login_webviews: HashMap<ProviderId, (Rc<ManagedWebView>, Arc<AtomicBool>)>,
+    auth_states: HashMap<ProviderId, PersistedAuthState>,
+    page_probes: Arc<Mutex<HashMap<ProviderId, PageProbeSnapshot>>>,
+    auth_revision: Arc<AtomicU64>,
+    last_seen_auth_revision: u64,
+    auth_inspection_in_flight: HashMap<ProviderId, bool>,
+    on_auth_changed: Option<Arc<dyn Fn(&mut App)>>,
     active_visible_provider: Option<ProviderId>,
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     last_bounds: HashMap<ProviderId, (i32, i32, i32, i32)>,
@@ -1296,10 +1793,18 @@ impl Default for WryProviderManager {
             webviews: HashMap::new(),
             contexts: HashMap::new(),
             page_ready: HashMap::new(),
+            auth_probe_pending: HashMap::new(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             ready_watch_tasks: HashMap::new(),
             created_at: HashMap::new(),
             login_windows: HashMap::new(),
+            login_webviews: HashMap::new(),
+            auth_states: HashMap::new(),
+            page_probes: Arc::new(Mutex::new(HashMap::new())),
+            auth_revision: Arc::new(AtomicU64::new(0)),
+            last_seen_auth_revision: 0,
+            auth_inspection_in_flight: HashMap::new(),
+            on_auth_changed: None,
             active_visible_provider: None,
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             last_bounds: HashMap::new(),
@@ -1311,6 +1816,276 @@ impl Default for WryProviderManager {
 }
 
 impl WryProviderManager {
+    pub fn set_on_auth_changed(&mut self, callback: Arc<dyn Fn(&mut App)>) {
+        self.on_auth_changed = Some(callback);
+    }
+
+    pub fn ensure_context(&mut self, provider: ProviderId) -> Result<&mut WebContext, String> {
+        if !self.contexts.contains_key(&provider) {
+            let dir = provider_profile_dir(provider.as_str())?;
+            self.contexts.insert(provider, WebContext::new(Some(dir)));
+        }
+        Ok(self
+            .contexts
+            .get_mut(&provider)
+            .expect("context should exist after insert"))
+    }
+
+    fn compute_provider_logged_in(&self, provider: ProviderId, now_unix: i64) -> bool {
+        if !provider.is_cloud() {
+            return false;
+        }
+        if let Some(state) = self.auth_states.get(&provider) {
+            return state.is_valid_at(now_unix);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let cookies_path = app_data_dir()
+                .join("profiles")
+                .join(provider.as_str())
+                .join("cookies");
+            if let Ok(content) = fs::read_to_string(cookies_path) {
+                let cookies = parse_netscape_cookies_file(&content);
+                match evaluate_provider_cookies(provider, &cookies, now_unix) {
+                    AuthCookieEval::Authenticated { .. } => return true,
+                    AuthCookieEval::Expired => return false,
+                    AuthCookieEval::None => {}
+                }
+            }
+            if provider == ProviderId::Deepseek {
+                return load_persisted_auth_state(provider)
+                    .map(|s| s.is_valid_at(now_unix))
+                    .unwrap_or(false);
+            }
+            return false;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            load_persisted_auth_state(provider)
+                .map(|s| s.is_valid_at(now_unix))
+                .unwrap_or(false)
+        }
+    }
+
+    pub fn is_provider_logged_in(&self, provider: ProviderId) -> bool {
+        self.compute_provider_logged_in(provider, now_unix_secs())
+    }
+
+    fn latest_probe(&self, provider: ProviderId) -> Option<PageProbeSnapshot> {
+        self.page_probes
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&provider).cloned())
+    }
+
+    fn record_auth_state(
+        &mut self,
+        provider: ProviderId,
+        next: PersistedAuthState,
+    ) -> Option<Arc<dyn Fn(&mut App)>> {
+        let prev_logged_in = self.compute_provider_logged_in(provider, next.checked_at_unix);
+        let next_logged_in = next.is_valid_at(next.checked_at_unix);
+        save_persisted_auth_state(provider, &next);
+        self.auth_states.insert(provider, next);
+        if prev_logged_in != next_logged_in {
+            self.on_auth_changed.clone()
+        } else {
+            None
+        }
+    }
+
+    fn register_login_webview(
+        &mut self,
+        provider: ProviderId,
+        webview: Rc<ManagedWebView>,
+        auth_probe_pending: Arc<AtomicBool>,
+    ) {
+        self.login_webviews
+            .insert(provider, (webview, auth_probe_pending));
+    }
+
+    fn unregister_login_webview(&mut self, provider: ProviderId) {
+        self.login_webviews.remove(&provider);
+        self.login_windows.remove(&provider);
+    }
+
+    /// 定期检查页面加载信号、IPC 登录探针更新与过期时间戳；无变化时零开销返回。
+    /// 必须从应用主线程异步上下文调用，禁止在 RefCell 借用或 GTK 信号回调内直接查询 Cookie。
+    pub fn poll_auth_updates(manager: &Rc<RefCell<Self>>, cx: &mut App) {
+        let now_unix = now_unix_secs();
+        let mut to_inspect: Vec<(ProviderId, Rc<ManagedWebView>)> = Vec::new();
+        let mut notify_cb: Option<Arc<dyn Fn(&mut App)>> = None;
+
+        {
+            let mut mgr = manager.borrow_mut();
+
+            // 1. 检查已记录的过期时间是否已到达。
+            let expired_providers: Vec<ProviderId> = mgr
+                .auth_states
+                .iter()
+                .filter_map(|(provider, state)| {
+                    if state.logged_in
+                        && state
+                            .expires_at_unix
+                            .map(|exp| exp <= now_unix)
+                            .unwrap_or(false)
+                    {
+                        Some(*provider)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for provider in expired_providers {
+                let expired = PersistedAuthState {
+                    logged_in: false,
+                    expires_at_unix: None,
+                    checked_at_unix: now_unix,
+                };
+                save_persisted_auth_state(provider, &expired);
+                mgr.auth_states.insert(provider, expired);
+                if notify_cb.is_none() {
+                    notify_cb = mgr.on_auth_changed.clone();
+                }
+            }
+
+            // 2. 收集刚完成加载的主面板或登录窗 WebView。
+            let rev = mgr.auth_revision.load(Ordering::Acquire);
+            let rev_changed = rev != mgr.last_seen_auth_revision;
+            if rev_changed {
+                mgr.last_seen_auth_revision = rev;
+            }
+
+            for provider in ProviderId::CLOUD {
+                if mgr
+                    .auth_inspection_in_flight
+                    .get(&provider)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let mut pending = false;
+                let mut target_wv: Option<Rc<ManagedWebView>> = None;
+
+                if let Some((login_wv, login_flag)) = mgr.login_webviews.get(&provider) {
+                    if login_flag.swap(false, Ordering::AcqRel) {
+                        pending = true;
+                        target_wv = Some(login_wv.clone());
+                    }
+                }
+                if !pending {
+                    if let Some(main_flag) = mgr.auth_probe_pending.get(&provider) {
+                        if main_flag.swap(false, Ordering::AcqRel) {
+                            pending = true;
+                            target_wv = mgr.webviews.get(&provider).cloned();
+                        }
+                    }
+                }
+                if pending {
+                    if let Some(wv) = target_wv {
+                        mgr.auth_inspection_in_flight.insert(provider, true);
+                        to_inspect.push((provider, wv));
+                    }
+                }
+            }
+
+            // 如果只是 IPC 探针回传更新了 URL/localStorage 且没有挂起任务，重新检查相应平台。
+            if rev_changed {
+                let probe_providers: Vec<ProviderId> = mgr
+                    .page_probes
+                    .lock()
+                    .map(|g| g.keys().copied().collect())
+                    .unwrap_or_default();
+                for provider in probe_providers {
+                    if to_inspect.iter().any(|(p, _)| *p == provider)
+                        || mgr
+                            .auth_inspection_in_flight
+                            .get(&provider)
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let wv = mgr
+                        .login_webviews
+                        .get(&provider)
+                        .map(|(w, _)| w.clone())
+                        .or_else(|| mgr.webviews.get(&provider).cloned());
+                    if let Some(wv) = wv {
+                        mgr.auth_inspection_in_flight.insert(provider, true);
+                        to_inspect.push((provider, wv));
+                    }
+                }
+            }
+        }
+
+        if let Some(cb) = notify_cb {
+            cb(cx);
+        }
+
+        for (provider, wv) in to_inspect {
+            Self::spawn_auth_inspection(manager.clone(), provider, wv, cx);
+        }
+    }
+
+    /// 异步触发所有已加载云端 WebView 的实时 Cookie / 会话检测（打开偏好设置 AI 页时调用）。
+    pub fn refresh_live_auth_states(manager: &Rc<RefCell<Self>>, cx: &mut App) {
+        let mut targets = Vec::new();
+        {
+            let mut mgr = manager.borrow_mut();
+            for provider in ProviderId::CLOUD {
+                if mgr
+                    .auth_inspection_in_flight
+                    .get(&provider)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let wv = mgr
+                    .login_webviews
+                    .get(&provider)
+                    .map(|(w, _)| w.clone())
+                    .or_else(|| mgr.webviews.get(&provider).cloned());
+                if let Some(wv) = wv {
+                    mgr.auth_inspection_in_flight.insert(provider, true);
+                    targets.push((provider, wv));
+                }
+            }
+        }
+        for (provider, wv) in targets {
+            Self::spawn_auth_inspection(manager.clone(), provider, wv, cx);
+        }
+    }
+
+    fn spawn_auth_inspection(
+        manager: Rc<RefCell<Self>>,
+        provider: ProviderId,
+        wv: Rc<ManagedWebView>,
+        cx: &mut App,
+    ) {
+        let _ = wv.evaluate_script(&build_auth_probe_script(provider));
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let _ = cx.update(|cx| {
+                let probe = manager.borrow().latest_probe(provider);
+                let state = inspect_webview_auth(provider, &wv, probe.as_ref());
+                let notify_cb = {
+                    let mut mgr = manager.borrow_mut();
+                    mgr.auth_inspection_in_flight.remove(&provider);
+                    mgr.record_auth_state(provider, state)
+                };
+                if let Some(cb) = notify_cb {
+                    cb(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn ensure_provider_webview(
         &mut self,
         provider: ProviderId,
@@ -1321,12 +2096,12 @@ impl WryProviderManager {
         if let Some(existing) = self.webviews.get(&provider) {
             return Ok(existing.clone());
         }
-        let dir = provider_profile_dir(provider.as_str())?;
-        let ctx = self
-            .contexts
-            .entry(provider)
-            .or_insert_with(|| WebContext::new(Some(dir)));
+        let page_probes = self.page_probes.clone();
+        let auth_revision = self.auth_revision.clone();
         let page_ready = Arc::new(AtomicBool::new(false));
+        let auth_probe_pending = Arc::new(AtomicBool::new(false));
+        let ipc_handler = make_auth_ipc_handler(provider, page_probes, auth_revision);
+        let ctx = self.ensure_context(provider)?;
         let wv = Rc::new(build_managed_webview(
             provider,
             window,
@@ -1335,9 +2110,12 @@ impl WryProviderManager {
             initial_bg,
             ctx,
             Some(page_ready.clone()),
+            Some(auth_probe_pending.clone()),
+            Some(ipc_handler),
         )?);
         self.webviews.insert(provider, wv.clone());
         self.page_ready.insert(provider, page_ready);
+        self.auth_probe_pending.insert(provider, auth_probe_pending);
         self.created_at.insert(provider, Instant::now());
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         self.last_bg.insert(provider, initial_bg);
@@ -1490,21 +2268,64 @@ impl WryProviderManager {
         Ok(())
     }
 
-    pub fn clear_session(&mut self, provider: ProviderId) -> Result<(), String> {
-        if let Some(wv) = self.webviews.get(&provider) {
-            wv.clear_all_browsing_data()
-                .map_err(|e| format!("清理 {} 浏览器数据失败：{e}", provider.label()))?;
-            let _ = wv.reload();
+    pub fn clear_session(manager: &Rc<RefCell<Self>>, provider: ProviderId, cx: &mut App) -> Result<(), String> {
+        let (login_handle, webview_err, notify_cb) = {
+            let mut mgr = manager.borrow_mut();
+            let login_handle = mgr.login_windows.remove(&provider);
+            mgr.login_webviews.remove(&provider);
+            let mut webview_err = None;
+            if let Some(wv) = mgr.webviews.get(&provider) {
+                if let Err(e) = wv.clear_all_browsing_data() {
+                    webview_err = Some(format!("清理 {} 浏览器数据失败：{e}", provider.label()));
+                } else {
+                    let _ = wv.reload();
+                }
+            }
+            if let Some(flag) = mgr.auth_probe_pending.get(&provider) {
+                flag.store(false, Ordering::Release);
+            }
+            if let Ok(mut probes) = mgr.page_probes.lock() {
+                probes.remove(&provider);
+            }
+            mgr.auth_inspection_in_flight.remove(&provider);
+            remove_persisted_auth_state(provider);
+            if let Ok(dir) = provider_profile_dir(provider.as_str()) {
+                if dir.exists() {
+                    let _ = fs::remove_dir_all(&dir);
+                    let _ = fs::create_dir_all(&dir);
+                }
+            }
+            if !mgr.webviews.contains_key(&provider) {
+                mgr.contexts.remove(&provider);
+            }
+            let cleared_state = PersistedAuthState {
+                logged_in: false,
+                expires_at_unix: None,
+                checked_at_unix: now_unix_secs(),
+            };
+            mgr.auth_states.insert(provider, cleared_state);
+            mgr.auth_revision.fetch_add(1, Ordering::Release);
+            mgr.last_seen_auth_revision = mgr.auth_revision.load(Ordering::Acquire);
+            (login_handle, webview_err, mgr.on_auth_changed.clone())
+        };
+
+        if let Some(handle) = login_handle {
+            let _ = handle.update(cx, |view, window, _| {
+                view.suppress_sync_on_drop = true;
+                window.remove_window();
+            });
         }
-        let dir = provider_profile_dir(provider.as_str())?;
-        if dir.exists() {
-            let _ = fs::remove_dir_all(&dir);
-            let _ = fs::create_dir_all(&dir);
+        if let Some(cb) = notify_cb {
+            cb(cx);
         }
-        Ok(())
+        match webview_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub fn get_sessions(&self) -> Vec<ProviderSessionInfo> {
+        let now_unix = now_unix_secs();
         ProviderId::CLOUD
             .into_iter()
             .map(|provider| {
@@ -1514,6 +2335,7 @@ impl WryProviderManager {
                     .map(|mut it| it.next().is_some())
                     .unwrap_or(false);
                 let active_loaded = self.webviews.contains_key(&provider);
+                let logged_in = self.compute_provider_logged_in(provider, now_unix);
                 ProviderSessionInfo {
                     id: provider,
                     id_str,
@@ -1521,6 +2343,7 @@ impl WryProviderManager {
                     url: provider.url().to_string(),
                     profile_path: dir.to_string_lossy().into_owned(),
                     has_session_data: has_data || active_loaded,
+                    logged_in,
                     active_loaded,
                 }
             })
@@ -1549,11 +2372,16 @@ impl WryProviderManager {
     }
 
     /// Opens or focuses a dedicated 980x740 sign-in window sharing the provider's persistent profile store.
-    pub fn open_login_window(&mut self, provider: ProviderId, cx: &mut App) -> Result<(), String> {
+    pub fn open_login_window(
+        manager: &Rc<RefCell<Self>>,
+        provider: ProviderId,
+        cx: &mut App,
+    ) -> Result<(), String> {
         if !provider.is_cloud() {
             return Ok(());
         }
-        if let Some(existing) = self.login_windows.get(&provider).cloned() {
+        let existing_handle = manager.borrow().login_windows.get(&provider).cloned();
+        if let Some(existing) = existing_handle {
             if existing
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
@@ -1568,7 +2396,8 @@ impl WryProviderManager {
             cx,
         ));
         let title: SharedString = login_window_title(provider).into();
-        let main_wv_ref = self.webviews.get(&provider).cloned();
+        let main_wv_ref = manager.borrow().webviews.get(&provider).cloned();
+        let manager_for_view = manager.clone();
 
         let handle = cx
             .open_window(
@@ -1589,12 +2418,15 @@ impl WryProviderManager {
                     window.set_window_title(&login_window_title(provider));
                     cx.new(|_| ProviderLoginWindowView {
                         provider,
+                        manager: manager_for_view,
                         webview: None,
-                        web_context: None,
                         error: None,
                         main_provider_webview: main_wv_ref,
                         page_ready: Arc::new(AtomicBool::new(false)),
+                        auth_probe_pending: Arc::new(AtomicBool::new(false)),
                         load_task: None,
+                        suppress_sync_on_drop: false,
+                        completing_login: false,
                         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                         last_bounds: None,
                     })
@@ -1602,7 +2434,7 @@ impl WryProviderManager {
             )
             .map_err(|e| format!("无法打开登录窗口：{e}"))?;
 
-        self.login_windows.insert(provider, handle);
+        manager.borrow_mut().login_windows.insert(provider, handle);
         Ok(())
     }
 }
@@ -1708,14 +2540,19 @@ impl Element for WryWebViewSlot {
 /// Separate sign-in window sharing the exact same persistent profile store as the main panel.
 pub struct ProviderLoginWindowView {
     provider: ProviderId,
+    manager: Rc<RefCell<WryProviderManager>>,
     webview: Option<Rc<ManagedWebView>>,
-    web_context: Option<WebContext>,
     error: Option<String>,
     main_provider_webview: Option<Rc<ManagedWebView>>,
     /// 页面加载完成信号，由 wry 的 on_page_load 回调置位。
     page_ready: Arc<AtomicBool>,
+    /// 登录页加载完成后置位，由异步任务在 RefCell 借用外安全执行登录态探测。
+    auth_probe_pending: Arc<AtomicBool>,
     /// 持有异步创建 WebView 的任务，避免阻塞渲染线程。
     load_task: Option<Task<()>>,
+    /// 清除凭证主动关闭登录窗时跳过 Drop 中的重载，避免竞态回写旧会话。
+    suppress_sync_on_drop: bool,
+    completing_login: bool,
     /// 上一次应用的窗口尺寸，避免每帧 set_bounds 触发底层反复布局而闪烁。
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     last_bounds: Option<(i32, i32, i32, i32)>,
@@ -1723,8 +2560,13 @@ pub struct ProviderLoginWindowView {
 
 impl Drop for ProviderLoginWindowView {
     fn drop(&mut self) {
-        if let Some(main_wv) = &self.main_provider_webview {
-            let _ = main_wv.reload();
+        if let Ok(mut mgr) = self.manager.try_borrow_mut() {
+            mgr.unregister_login_webview(self.provider);
+        }
+        if !self.suppress_sync_on_drop {
+            if let Some(main_wv) = &self.main_provider_webview {
+                let _ = main_wv.reload();
+            }
         }
     }
 }
@@ -1798,11 +2640,55 @@ impl Render for ProviderLoginWindowView {
                                     .text_color(rgb(0xffffff))
                                     .cursor_pointer()
                                     .child("完成登录并同步")
-                                    .on_click(cx.listener(|this, _, window, _| {
-                                        if let Some(main_wv) = &this.main_provider_webview {
-                                            let _ = main_wv.reload();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.completing_login {
+                                            return;
                                         }
-                                        window.remove_window();
+                                        this.completing_login = true;
+                                        let provider = this.provider;
+                                        let manager = this.manager.clone();
+                                        let login_wv = this.webview.clone();
+                                        let main_wv = this.main_provider_webview.clone();
+                                        let window_handle = window.window_handle();
+
+                                        if let Some(wv) = login_wv {
+                                            let _ = wv.evaluate_script(&build_auth_probe_script(provider));
+                                            cx.spawn(async move |this, cx| {
+                                                cx.background_executor()
+                                                    .timer(Duration::from_millis(160))
+                                                    .await;
+                                                let _ = cx.update(|cx| {
+                                                    let probe = manager.borrow().latest_probe(provider);
+                                                    let state = inspect_webview_auth(
+                                                        provider,
+                                                        &wv,
+                                                        probe.as_ref(),
+                                                    );
+                                                    let notify_cb = manager
+                                                        .borrow_mut()
+                                                        .record_auth_state(provider, state);
+                                                    if let Some(main_wv) = main_wv {
+                                                        let _ = main_wv.reload();
+                                                    }
+                                                    if let Some(cb) = notify_cb {
+                                                        cb(cx);
+                                                    }
+                                                    let _ = this.update(cx, |view, _| {
+                                                        view.suppress_sync_on_drop = true;
+                                                    });
+                                                    let _ = window_handle.update(cx, |_, window, _| {
+                                                        window.remove_window();
+                                                    });
+                                                });
+                                            })
+                                            .detach();
+                                        } else {
+                                            this.suppress_sync_on_drop = true;
+                                            if let Some(main_wv) = main_wv {
+                                                let _ = main_wv.reload();
+                                            }
+                                            window.remove_window();
+                                        }
                                     })),
                             ),
                     ),
@@ -1953,30 +2839,40 @@ impl Element for LoginWebViewElement {
                 view.update(cx, |this, cx| {
                     let provider = this.provider;
                     let page_ready = this.page_ready.clone();
+                    let auth_probe_pending = this.auth_probe_pending.clone();
                     let title = login_window_title(provider);
+                    let manager = this.manager.clone();
 
-                    let dir = match provider_profile_dir(provider.as_str()) {
-                        Ok(dir) => dir,
-                        Err(err) => {
-                            this.error = Some(err);
-                            this.load_task = None;
-                            cx.notify();
-                            return None;
-                        }
+                    let created_wv = {
+                        let mut mgr = manager.borrow_mut();
+                        let page_probes = mgr.page_probes.clone();
+                        let auth_revision = mgr.auth_revision.clone();
+                        let ipc_handler = make_auth_ipc_handler(provider, page_probes, auth_revision);
+                        mgr.ensure_context(provider).and_then(|ctx| {
+                            build_managed_webview(
+                                provider,
+                                window,
+                                &title,
+                                bounds,
+                                LOGIN_WEBVIEW_BG,
+                                ctx,
+                                Some(page_ready.clone()),
+                                Some(auth_probe_pending.clone()),
+                                Some(ipc_handler),
+                            )
+                        })
                     };
-                    let ctx = this
-                        .web_context
-                        .get_or_insert_with(|| WebContext::new(Some(dir)));
-                    match build_managed_webview(
-                        provider,
-                        window,
-                        &title,
-                        bounds,
-                        LOGIN_WEBVIEW_BG,
-                        ctx,
-                        Some(page_ready.clone()),
-                    ) {
-                        Ok(wv) => Some((Rc::new(wv), page_ready)),
+
+                    match created_wv {
+                        Ok(wv) => {
+                            let wv = Rc::new(wv);
+                            manager.borrow_mut().register_login_webview(
+                                provider,
+                                wv.clone(),
+                                auth_probe_pending,
+                            );
+                            Some((wv, page_ready))
+                        }
                         Err(err) => {
                             this.error = Some(err);
                             this.load_task = None;
@@ -2167,5 +3063,156 @@ mod tests {
             assert!(script.contains("ClipboardEvent"));
             assert!(script.contains("linearizability"));
         }
+    }
+
+    #[test]
+    fn aligns_x11_logical_rect_edges_without_truncation_drift() {
+        assert_eq!(
+            compute_aligned_logical_rect(100, 200, 500, 600, 1.0),
+            (100, 200, 500, 600)
+        );
+        // scale=2 时奇数物理边界分别四舍五入，确保右下边界与主窗体对齐。
+        assert_eq!(
+            compute_aligned_logical_rect(101, 201, 501, 601, 2.0),
+            (51, 101, 250, 300)
+        );
+        // 负坐标（副屏位于主屏左侧/上方）保持方向一致。
+        assert_eq!(
+            compute_aligned_logical_rect(-101, -3, 501, 601, 2.0),
+            (-51, -2, 251, 301)
+        );
+    }
+
+    #[test]
+    fn parses_netscape_cookies_including_httponly_prefix() {
+        let sample = "\
+# Netscape HTTP Cookie File
+# Comment line
+
+#HttpOnly_.chatgpt.com\tTRUE\t/\tTRUE\t1900000000\t__Secure-next-auth.session-token.0\tabc123
+.doubao.com\tTRUE\t/\tTRUE\t0\tsessionid\tsession-val
+.google.com\tTRUE\t/\tTRUE\t1700000000\t__Secure-1PSID\told-val
+invalid-line
+";
+        let cookies = parse_netscape_cookies_file(sample);
+        assert_eq!(cookies.len(), 3);
+        assert_eq!(cookies[0].domain, "chatgpt.com");
+        assert_eq!(cookies[0].name, "__Secure-next-auth.session-token.0");
+        assert_eq!(cookies[0].expires_unix, Some(1_900_000_000));
+        assert_eq!(cookies[1].domain, "doubao.com");
+        assert_eq!(cookies[1].expires_unix, None);
+        assert_eq!(cookies[2].domain, "google.com");
+        assert_eq!(cookies[2].expires_unix, Some(1_700_000_000));
+    }
+
+    #[test]
+    fn evaluates_provider_auth_cookies_and_expiration() {
+        let now = 1_800_000_000;
+        let chatgpt_valid = vec![CookieSnapshot {
+            domain: "chatgpt.com".into(),
+            name: "__Secure-next-auth.session-token.0".into(),
+            value: "token-part".into(),
+            expires_unix: Some(now + 3600),
+        }];
+        assert_eq!(
+            evaluate_provider_cookies(ProviderId::Chatgpt, &chatgpt_valid, now),
+            AuthCookieEval::Authenticated {
+                expires_at_unix: Some(now + 3600),
+            }
+        );
+
+        let gemini_expired = vec![CookieSnapshot {
+            domain: "google.com".into(),
+            name: "__Secure-1PSID".into(),
+            value: "expired-token".into(),
+            expires_unix: Some(now - 10),
+        }];
+        assert_eq!(
+            evaluate_provider_cookies(ProviderId::Gemini, &gemini_expired, now),
+            AuthCookieEval::Expired
+        );
+
+        let doubao_session = vec![CookieSnapshot {
+            domain: "www.doubao.com".into(),
+            name: "sessionid".into(),
+            value: "live-session".into(),
+            expires_unix: None,
+        }];
+        assert_eq!(
+            evaluate_provider_cookies(ProviderId::Doubao, &doubao_session, now),
+            AuthCookieEval::Authenticated {
+                expires_at_unix: None,
+            }
+        );
+
+        let empty_value = vec![CookieSnapshot {
+            domain: "deepseek.com".into(),
+            name: "ds_session_id".into(),
+            value: "   ".into(),
+            expires_unix: Some(now + 3600),
+        }];
+        assert_eq!(
+            evaluate_provider_cookies(ProviderId::Deepseek, &empty_value, now),
+            AuthCookieEval::None
+        );
+
+        // Domain mismatch must not authenticate.
+        let wrong_domain = vec![CookieSnapshot {
+            domain: "evilchatgpt.com".into(),
+            name: "__Secure-next-auth.session-token".into(),
+            value: "fake".into(),
+            expires_unix: Some(now + 3600),
+        }];
+        assert_eq!(
+            evaluate_provider_cookies(ProviderId::Chatgpt, &wrong_domain, now),
+            AuthCookieEval::None
+        );
+    }
+
+    #[test]
+    fn detects_login_redirect_urls_as_logged_out() {
+        assert!(is_login_url(
+            ProviderId::Gemini,
+            "https://accounts.google.com/v3/signin/identifier?continue=https://gemini.google.com"
+        ));
+        assert!(is_login_url(
+            ProviderId::Chatgpt,
+            "https://auth.openai.com/log-in"
+        ));
+        assert!(is_login_url(
+            ProviderId::Chatgpt,
+            "https://chatgpt.com/auth/login?next=%2F"
+        ));
+        assert!(is_login_url(
+            ProviderId::Deepseek,
+            "https://chat.deepseek.com/sign_in"
+        ));
+        assert!(!is_login_url(
+            ProviderId::Chatgpt,
+            "https://chatgpt.com/c/123456"
+        ));
+
+        let now = 1_800_000_000;
+        let cookies = vec![CookieSnapshot {
+            domain: "chatgpt.com".into(),
+            name: "__Secure-next-auth.session-token".into(),
+            value: "stale-token".into(),
+            expires_unix: Some(now + 3600),
+        }];
+        let probe = PageProbeSnapshot {
+            url: "https://auth.openai.com/authorize".into(),
+            storage_auth: false,
+            received_at_unix: now,
+        };
+        let state = evaluate_live_auth(ProviderId::Chatgpt, &cookies, Some(&probe), now);
+        assert!(!state.logged_in);
+
+        let ds_probe = PageProbeSnapshot {
+            url: "https://chat.deepseek.com/".into(),
+            storage_auth: true,
+            received_at_unix: now,
+        };
+        let ds_state = evaluate_live_auth(ProviderId::Deepseek, &[], Some(&ds_probe), now);
+        assert!(ds_state.logged_in);
     }
 }

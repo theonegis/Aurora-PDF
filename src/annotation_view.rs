@@ -489,7 +489,7 @@ impl AuroraApp {
                     .flex_col()
                     .gap(px(12.0))
                     .child(self.annotation_quote(&editor.annotation.quote))
-                    .child(Input::new(&self.note_input).h(px(100.0)))
+                    .child(Input::new(&self.note_input).bg(p.card_bg).h(px(100.0)))
                     .child(
                         div()
                             .flex()
@@ -748,12 +748,14 @@ impl AuroraApp {
             })
             .children(HighlightColor::OPTIONS.into_iter().enumerate().map(
                 |(index, color)| {
+                    let hover_bg = p.card_bg.blend(p.soft_accent);
                     div()
                         .id(("highlight-menu-color", index))
                         .w_full()
                         .h(px(26.0))
                         .px(px(8.0))
                         .rounded(px(5.0))
+                        .bg(p.card_bg)
                         .flex()
                         .items_center()
                         .gap(px(8.0))
@@ -769,7 +771,7 @@ impl AuroraApp {
                         .child(format!("{}色", color.label()))
                         .when(enabled, |el| {
                             el.cursor_pointer()
-                                .hover(|el| el.bg(p.soft_accent))
+                                .hover(move |el| el.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.annotate_selection(
                                         AnnotationKind::Highlight { color },

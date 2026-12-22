@@ -24,12 +24,13 @@ use crate::pdf_engine::{
 };
 use crate::webview_manager::{ProviderSessionInfo, WryProviderManager, WryWebViewSlot};
 use gpui::{
-    actions, canvas, div, img, prelude::*, px, relative, rgb, AnyElement, App, Bounds,
-    ClipboardItem, Context, CursorStyle, Decorations, DispatchPhase, Entity, FocusHandle, Focusable, FontWeight,
-    HighlightStyle, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Modifiers, ParentElement, Pixels, Point, Render, RenderImage,
-    ScrollHandle, ScrollWheelEvent, SharedString, Styled, Subscription, TextLayout, Window,
-    WindowControlArea,
+    actions, canvas, div, img, prelude::*, px, relative, rgb, uniform_list, AnyElement, AnyView,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Decorations, DispatchPhase, Entity,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, InteractiveElement, IntoElement,
+    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Modifiers,
+    ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle, ScrollStrategy,
+    ScrollWheelEvent, SharedString, Styled, Subscription, TextLayout, UniformListScrollHandle,
+    Window, WindowControlArea,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
@@ -114,6 +115,10 @@ pub fn sync_gpui_component_theme(palette: &ThemePalette, cx: &mut App) {
     } else {
         gpui_component::ThemeMode::Light
     };
+    let surface_soft = palette.card_bg.blend(palette.soft_accent);
+    let surface_muted = palette
+        .card_bg
+        .blend(palette.with_alpha(palette.accent, 0.06));
     theme.colors.background = palette.canvas_bg.into();
     theme.colors.foreground = palette.ink.into();
     theme.colors.primary = palette.accent.into();
@@ -125,9 +130,24 @@ pub fn sync_gpui_component_theme(palette: &ThemePalette, cx: &mut App) {
     theme.colors.input = palette.line.into();
     theme.colors.ring = palette.accent.into();
     theme.colors.caret = palette.accent.into();
+    theme.colors.muted = surface_muted.into();
     theme.colors.muted_foreground = palette.muted.into();
+    theme.colors.secondary = surface_muted.into();
+    theme.colors.secondary_hover = surface_soft.into();
+    theme.colors.secondary_active = surface_soft.into();
+    theme.colors.secondary_foreground = palette.ink.into();
     theme.colors.popover = palette.card_bg.into();
     theme.colors.popover_foreground = palette.ink.into();
+    theme.colors.list = palette.card_bg.into();
+    theme.colors.list_even = surface_muted.into();
+    theme.colors.list_head = surface_muted.into();
+    theme.colors.list_hover = surface_soft.into();
+    theme.colors.list_active = surface_soft.into();
+    theme.colors.list_active_border = palette.accent.into();
+    theme.colors.selection = palette.with_alpha(palette.accent, 0.28).into();
+    theme.colors.scrollbar = gpui::transparent_black();
+    theme.colors.scrollbar_thumb = palette.with_alpha(palette.accent, 0.32).into();
+    theme.colors.scrollbar_thumb_hover = palette.with_alpha(palette.accent, 0.52).into();
     // Root fills the window with theme.background and gpui-component's window
     // border draws a square 1px frame. On Linux/Windows the rounded app root
     // provides the visible surface, so keep the backdrop transparent instead
@@ -136,6 +156,46 @@ pub fn sync_gpui_component_theme(palette: &ThemePalette, cx: &mut App) {
     {
         theme.colors.background = gpui::transparent_black();
         theme.colors.window_border = gpui::transparent_black();
+    }
+}
+
+/// Tooltip that opens above the cursor so model-bar buttons never get clipped
+/// by the native WebView stacked directly below the bar (Linux/Windows/macOS).
+struct UpwardTooltip {
+    text: SharedString,
+}
+
+impl UpwardTooltip {
+    fn build(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
+        let text = text.into();
+        cx.new(|_| Self { text }).into()
+    }
+}
+
+impl Render for UpwardTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = gpui_component::Theme::global(cx);
+        div()
+            .relative()
+            .px(px(6.0))
+            .h(px(1.0))
+            .child(
+                div()
+                    .relative()
+                    .top(px(-38.0))
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(theme.colors.popover)
+                    .text_color(theme.colors.popover_foreground)
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .shadow_md()
+                    .font_family(theme.font_family.clone())
+                    .text_size(px(13.0))
+                    .whitespace_nowrap()
+                    .child(self.text.clone()),
+            )
     }
 }
 
@@ -356,6 +416,9 @@ pub struct AuroraApp {
     ui_font_dropdown_open: bool,
     epub_font_dropdown_open: bool,
     local_model_dropdown_open: bool,
+    ui_font_scroll_handle: UniformListScrollHandle,
+    epub_font_scroll_handle: UniformListScrollHandle,
+    local_model_scroll_handle: ScrollHandle,
     command_list_scroll_handle: ScrollHandle,
 
     // Input entities
@@ -372,6 +435,7 @@ pub struct AuroraApp {
     _pinch_monitor: PinchGestureMonitor,
     _pinch_task: gpui::Task<()>,
     _pinch_pump_task: gpui::Task<()>,
+    _auth_poll_task: gpui::Task<()>,
 }
 
 impl Focusable for AuroraApp {
@@ -481,7 +545,28 @@ impl AuroraApp {
         ));
 
         let wry_manager = Rc::new(RefCell::new(WryProviderManager::default()));
+        let weak_app = cx.entity().downgrade();
+        wry_manager.borrow_mut().set_on_auth_changed(Arc::new(move |cx| {
+            let _ = weak_app.update(cx, |app, cx| {
+                app.sessions = app.wry_manager.borrow().get_sessions();
+                cx.notify();
+            });
+        }));
         let sessions = wry_manager.borrow().get_sessions();
+        let wry_manager_poll = wry_manager.clone();
+        let auth_poll_task = cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(700))
+                    .await;
+                let updated = cx.update(|cx| {
+                    WryProviderManager::poll_auth_updates(&wry_manager_poll, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
 
         let (pinch_monitor, pinch_rx) = PinchGestureMonitor::install(window);
         let pinch_pump: Option<PinchPump> = pinch_monitor.pump();
@@ -574,6 +659,9 @@ impl AuroraApp {
             ui_font_dropdown_open: false,
             epub_font_dropdown_open: false,
             local_model_dropdown_open: false,
+            ui_font_scroll_handle: UniformListScrollHandle::new(),
+            epub_font_scroll_handle: UniformListScrollHandle::new(),
+            local_model_scroll_handle: ScrollHandle::new(),
             command_list_scroll_handle: ScrollHandle::new(),
             search_input,
             composer_input,
@@ -587,6 +675,7 @@ impl AuroraApp {
             _pinch_monitor: pinch_monitor,
             _pinch_task: pinch_task,
             _pinch_pump_task: pinch_pump_task,
+            _auth_poll_task: auth_poll_task,
         };
         app.sync_command_template_inputs(window, cx);
         app
@@ -1043,6 +1132,8 @@ impl AuroraApp {
         self.sessions = self.wry_manager.borrow().get_sessions();
         self.sync_command_template_inputs(window, cx);
         if tab == SettingsTab::Ai {
+            let mgr = self.wry_manager.clone();
+            WryProviderManager::refresh_live_auth_states(&mgr, cx);
             self.refresh_local_models(cx);
         }
         cx.notify();
@@ -1901,7 +1992,7 @@ impl AuroraApp {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
-                                .child(Input::new(&self.search_input)),
+                                .child(Input::new(&self.search_input).bg(p.card_bg)),
                         )
                     })
                     .child(
@@ -3614,21 +3705,48 @@ impl AuroraApp {
                                 )
                             })
                             .when(is_cloud, |el| {
-                                el.child(self.wv_mini_btn(
-                                    "wv-login-btn",
-                                    "icons/phosphor-regular/sign-in.svg",
-                                    "登录",
-                                    cx.listener(move |this, _, _, cx| {
-                                        let res = this
-                                            .wry_manager
-                                            .borrow_mut()
-                                            .open_login_window(active_provider, cx);
-                                        if let Err(err) = res {
-                                            this.set_cloud_notice(err, cx);
-                                        }
-                                    }),
-                                ))
-                                .child(self.wv_mini_btn(
+                                let active_logged_in = self
+                                    .wry_manager
+                                    .borrow()
+                                    .is_provider_logged_in(active_provider);
+                                let login_btn = if active_logged_in {
+                                    div()
+                                        .id("wv-login-btn")
+                                        .size(px(28.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(0.45)
+                                        .cursor_default()
+                                        .tooltip(|_window, cx| UpwardTooltip::build("已登录", cx))
+                                        .child(
+                                            gpui::svg()
+                                                .size(px(18.0))
+                                                .text_color(p.muted)
+                                                .path("icons/phosphor-regular/sign-in.svg"),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    self.wv_mini_btn(
+                                        "wv-login-btn",
+                                        "icons/phosphor-regular/sign-in.svg",
+                                        "登录",
+                                        cx.listener(move |this, _, _, cx| {
+                                            let mgr = this.wry_manager.clone();
+                                            let res = WryProviderManager::open_login_window(
+                                                &mgr,
+                                                active_provider,
+                                                cx,
+                                            );
+                                            if let Err(err) = res {
+                                                this.set_cloud_notice(err, cx);
+                                            }
+                                        }),
+                                    )
+                                    .into_any_element()
+                                };
+                                el.child(login_btn).child(self.wv_mini_btn(
                                     "wv-reload-btn",
                                     "icons/phosphor-regular/arrow-clockwise.svg",
                                     "刷新",
@@ -3712,7 +3830,7 @@ impl AuroraApp {
             .cursor_pointer()
             .hover(|s| s.bg(p.soft_accent).text_color(p.ink))
             .on_click(on_click)
-            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label).build(window, cx))
+            .tooltip(move |_window, cx| UpwardTooltip::build(label, cx))
             .child(gpui::svg().size(px(18.0)).text_color(p.soft_ink).path(icon))
     }
 
@@ -4066,12 +4184,15 @@ impl AuroraApp {
             .top(px(top))
             .w(px(260.0))
             .max_h(px((f32::from(vp.height) - top - 8.0).max(80.0)))
+            .overflow_x_hidden()
             .overflow_y_scroll()
+            .occlude()
             .p(px(5.0))
             .rounded(px(10.0))
             .bg(p.card_bg)
             .border_1()
             .border_color(p.with_alpha(p.accent, 0.30))
+            .shadow_md()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(self.render_annotation_actions(cx))
             .child(
@@ -4097,9 +4218,11 @@ impl AuroraApp {
                 div()
                     .id(SharedString::from(format!("ctx-{}", cmd.id)))
                     .w_full()
+                    .flex_shrink_0()
                     .px(px(9.0))
                     .py(px(7.0))
                     .rounded(px(7.0))
+                    .bg(p.card_bg)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4140,6 +4263,7 @@ impl AuroraApp {
             .id("modal-scrim")
             .absolute()
             .inset_0()
+            .occlude()
             .p(px(20.0))
             .bg(rgba_bg(15, 32, 39, 0.42))
             .flex()
@@ -4297,7 +4421,7 @@ impl AuroraApp {
             .min_w(px(260.0))
             .p(px(14.0))
             .rounded(px(12.0))
-            .bg(p.with_alpha(p.accent, 0.045))
+            .bg(p.card_bg.blend(p.with_alpha(p.accent, 0.045)))
             .border_1()
             .border_color(p.line)
             .flex()
@@ -4436,7 +4560,11 @@ impl AuroraApp {
                                             .border_1()
                                             .border_color(p.line),
                                     )
-                                    .child(div().w(px(96.0)).child(Input::new(&self.custom_hex_input))),
+                                    .child(
+                                        div()
+                                            .w(px(96.0))
+                                            .child(Input::new(&self.custom_hex_input).bg(p.card_bg)),
+                                    ),
                             ),
                     )
                     // UI Font selector
@@ -4472,7 +4600,7 @@ impl AuroraApp {
                                     .rounded(px(7.0))
                                     .border_1()
                                     .border_color(p.with_alpha(p.accent, 0.25))
-                                    .bg(p.with_alpha(p.accent, 0.04))
+                                    .bg(p.card_bg.blend(p.with_alpha(p.accent, 0.04)))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -4482,51 +4610,138 @@ impl AuroraApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.ui_font_dropdown_open = !this.ui_font_dropdown_open;
                                         this.epub_font_dropdown_open = false;
+                                        if this.ui_font_dropdown_open {
+                                            let active_ix = if this.settings.ui_font
+                                                == SYSTEM_FONT_VALUE
+                                            {
+                                                0
+                                            } else {
+                                                this.system_fonts
+                                                    .iter()
+                                                    .position(|f| f == &this.settings.ui_font)
+                                                    .map(|i| i + 1)
+                                                    .unwrap_or(0)
+                                            };
+                                            this.ui_font_scroll_handle
+                                                .scroll_to_item(active_ix, ScrollStrategy::Center);
+                                        }
                                         cx.notify();
                                     }))
                                     .child(ui_font_label)
                                     .child("▾"),
                             )
                             .when(self.ui_font_dropdown_open, |el| {
+                                let item_count = self.system_fonts.len() + 1;
+                                let entity = cx.entity().clone();
                                 el.child(
                                     div()
-                                        .id("ui-font-list")
-                                        .max_h(px(140.0))
-                                        .overflow_y_scroll()
+                                        .id("ui-font-list-wrap")
+                                        .h(px(164.0))
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .relative()
+                                        .overflow_hidden()
+                                        .occlude()
                                         .rounded(px(7.0))
                                         .border_1()
                                         .border_color(p.line)
                                         .bg(p.card_bg)
-                                        .p(px(4.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(self.font_option_row(
-                                            "ui-font-sys",
-                                            "系统默认",
-                                            self.settings.ui_font == SYSTEM_FONT_VALUE,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.settings.ui_font = SYSTEM_FONT_VALUE.into();
-                                                this.ui_font_dropdown_open = false;
-                                                this.apply_settings_change(cx);
-                                            }),
-                                        ))
-                                        .children(self.system_fonts.iter().enumerate().map(
-                                            |(idx, fname)| {
-                                                let fn_c = fname.clone();
-                                                let active = self.settings.ui_font == *fname;
-                                                self.font_option_row(
-                                                    SharedString::from(format!("ui-f-{idx}")),
-                                                    fname.clone(),
-                                                    active,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.settings.ui_font = fn_c.clone();
-                                                        this.ui_font_dropdown_open = false;
-                                                        this.apply_settings_change(cx);
-                                                    }),
-                                                )
-                                            },
-                                        )),
+                                        .shadow_sm()
+                                        .child(
+                                            uniform_list("ui-font-list", item_count, move |range, _window, cx| {
+                                                let (card_bg, active_bg, accent, ink, rows) = {
+                                                    let app = entity.read(cx);
+                                                    let p = &app.palette;
+                                                    let active_bg = p.card_bg.blend(p.soft_accent);
+                                                    let rows: Vec<_> = range
+                                                        .map(|ix| {
+                                                            if ix == 0 {
+                                                                (
+                                                                    ix,
+                                                                    SharedString::from("系统默认"),
+                                                                    SYSTEM_FONT_VALUE.to_string(),
+                                                                    app.settings.ui_font
+                                                                        == SYSTEM_FONT_VALUE,
+                                                                )
+                                                            } else {
+                                                                let fname =
+                                                                    &app.system_fonts[ix - 1];
+                                                                (
+                                                                    ix,
+                                                                    SharedString::from(fname.clone()),
+                                                                    fname.clone(),
+                                                                    app.settings.ui_font == *fname,
+                                                                )
+                                                            }
+                                                        })
+                                                        .collect();
+                                                    (p.card_bg, active_bg, p.accent, p.ink, rows)
+                                                };
+                                                rows.into_iter()
+                                                    .map(|(ix, label, value, active)| {
+                                                        let entity_click = entity.clone();
+                                                        div()
+                                                            .h(px(30.0))
+                                                            .w_full()
+                                                            .pb(px(2.0))
+                                                            .bg(card_bg)
+                                                            .child(
+                                                                div()
+                                                                    .id(("ui-f", ix))
+                                                                    .h(px(28.0))
+                                                                    .w_full()
+                                                                    .px(px(8.0))
+                                                                    .rounded(px(5.0))
+                                                                    .bg(if active {
+                                                                        active_bg
+                                                                    } else {
+                                                                        card_bg
+                                                                    })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .truncate()
+                                                                    .text_size(px(12.5))
+                                                                    .text_color(if active {
+                                                                        accent
+                                                                    } else {
+                                                                        ink
+                                                                    })
+                                                                    .font_weight(if active {
+                                                                        FontWeight::BOLD
+                                                                    } else {
+                                                                        FontWeight::NORMAL
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| s.bg(active_bg))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        entity_click.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                this.settings
+                                                                                    .ui_font =
+                                                                                    value.clone();
+                                                                                this.ui_font_dropdown_open =
+                                                                                    false;
+                                                                                this.apply_settings_change(
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    })
+                                                                    .child(label),
+                                                            )
+                                                    })
+                                                    .collect()
+                                            })
+                                            .size_full()
+                                            .bg(p.card_bg)
+                                            .p(px(4.0))
+                                            .pr(px(12.0))
+                                            .track_scroll(self.ui_font_scroll_handle.clone()),
+                                        )
+                                        .vertical_scrollbar(&self.ui_font_scroll_handle),
                                 )
                             }),
                     )
@@ -4593,7 +4808,7 @@ impl AuroraApp {
                                     .rounded(px(7.0))
                                     .border_1()
                                     .border_color(p.with_alpha(p.accent, 0.25))
-                                    .bg(p.with_alpha(p.accent, 0.04))
+                                    .bg(p.card_bg.blend(p.with_alpha(p.accent, 0.04)))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -4601,53 +4816,143 @@ impl AuroraApp {
                                     .text_color(p.ink)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.epub_font_dropdown_open = !this.epub_font_dropdown_open;
+                                        this.epub_font_dropdown_open =
+                                            !this.epub_font_dropdown_open;
                                         this.ui_font_dropdown_open = false;
+                                        if this.epub_font_dropdown_open {
+                                            let active_ix = if this.settings.epub_font
+                                                == "Songti SC"
+                                            {
+                                                0
+                                            } else {
+                                                this.system_fonts
+                                                    .iter()
+                                                    .position(|f| f == &this.settings.epub_font)
+                                                    .map(|i| i + 1)
+                                                    .unwrap_or(0)
+                                            };
+                                            this.epub_font_scroll_handle
+                                                .scroll_to_item(active_ix, ScrollStrategy::Center);
+                                        }
                                         cx.notify();
                                     }))
                                     .child(epub_font_label.clone())
                                     .child("▾"),
                             )
                             .when(self.epub_font_dropdown_open, |el| {
+                                let item_count = self.system_fonts.len() + 1;
+                                let entity = cx.entity().clone();
                                 el.child(
                                     div()
-                                        .id("epub-font-list")
-                                        .max_h(px(140.0))
-                                        .overflow_y_scroll()
+                                        .id("epub-font-list-wrap")
+                                        .h(px(164.0))
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .relative()
+                                        .overflow_hidden()
+                                        .occlude()
                                         .rounded(px(7.0))
                                         .border_1()
                                         .border_color(p.line)
                                         .bg(p.card_bg)
-                                        .p(px(4.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(self.font_option_row(
-                                            "epub-font-default",
-                                            "默认学术衬线 (Songti SC)",
-                                            self.settings.epub_font == "Songti SC",
-                                            cx.listener(|this, _, _, cx| {
-                                                this.settings.epub_font = "Songti SC".into();
-                                                this.epub_font_dropdown_open = false;
-                                                this.apply_settings_change(cx);
-                                            }),
-                                        ))
-                                        .children(self.system_fonts.iter().enumerate().map(
-                                            |(idx, fname)| {
-                                                let fn_c = fname.clone();
-                                                let active = self.settings.epub_font == *fname;
-                                                self.font_option_row(
-                                                    SharedString::from(format!("epub-f-{idx}")),
-                                                    fname.clone(),
-                                                    active,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.settings.epub_font = fn_c.clone();
-                                                        this.epub_font_dropdown_open = false;
-                                                        this.apply_settings_change(cx);
-                                                    }),
-                                                )
-                                            },
-                                        )),
+                                        .shadow_sm()
+                                        .child(
+                                            uniform_list("epub-font-list", item_count, move |range, _window, cx| {
+                                                let (card_bg, active_bg, accent, ink, rows) = {
+                                                    let app = entity.read(cx);
+                                                    let p = &app.palette;
+                                                    let active_bg = p.card_bg.blend(p.soft_accent);
+                                                    let rows: Vec<_> = range
+                                                        .map(|ix| {
+                                                            if ix == 0 {
+                                                                (
+                                                                    ix,
+                                                                    SharedString::from(
+                                                                        "默认学术衬线 (Songti SC)",
+                                                                    ),
+                                                                    "Songti SC".to_string(),
+                                                                    app.settings.epub_font
+                                                                        == "Songti SC",
+                                                                )
+                                                            } else {
+                                                                let fname =
+                                                                    &app.system_fonts[ix - 1];
+                                                                (
+                                                                    ix,
+                                                                    SharedString::from(fname.clone()),
+                                                                    fname.clone(),
+                                                                    app.settings.epub_font == *fname,
+                                                                )
+                                                            }
+                                                        })
+                                                        .collect();
+                                                    (p.card_bg, active_bg, p.accent, p.ink, rows)
+                                                };
+                                                rows.into_iter()
+                                                    .map(|(ix, label, value, active)| {
+                                                        let entity_click = entity.clone();
+                                                        div()
+                                                            .h(px(30.0))
+                                                            .w_full()
+                                                            .pb(px(2.0))
+                                                            .bg(card_bg)
+                                                            .child(
+                                                                div()
+                                                                    .id(("epub-f", ix))
+                                                                    .h(px(28.0))
+                                                                    .w_full()
+                                                                    .px(px(8.0))
+                                                                    .rounded(px(5.0))
+                                                                    .bg(if active {
+                                                                        active_bg
+                                                                    } else {
+                                                                        card_bg
+                                                                    })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .truncate()
+                                                                    .text_size(px(12.5))
+                                                                    .text_color(if active {
+                                                                        accent
+                                                                    } else {
+                                                                        ink
+                                                                    })
+                                                                    .font_weight(if active {
+                                                                        FontWeight::BOLD
+                                                                    } else {
+                                                                        FontWeight::NORMAL
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| s.bg(active_bg))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        entity_click.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                this.settings
+                                                                                    .epub_font =
+                                                                                    value.clone();
+                                                                                this.epub_font_dropdown_open =
+                                                                                    false;
+                                                                                this.apply_settings_change(
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    })
+                                                                    .child(label),
+                                                            )
+                                                    })
+                                                    .collect()
+                                            })
+                                            .size_full()
+                                            .bg(p.card_bg)
+                                            .p(px(4.0))
+                                            .pr(px(12.0))
+                                            .track_scroll(self.epub_font_scroll_handle.clone()),
+                                        )
+                                        .vertical_scrollbar(&self.epub_font_scroll_handle),
                                 )
                             }),
                     )
@@ -4711,16 +5016,18 @@ impl AuroraApp {
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
         let p = &self.palette;
+        let active_bg = p.card_bg.blend(p.soft_accent);
         div()
             .id(id.into())
+            .w_full()
+            .flex_shrink_0()
             .px(px(8.0))
             .py(px(5.0))
             .rounded(px(5.0))
-            .bg(if active {
-                p.soft_accent
-            } else {
-                gpui::transparent_black().into()
-            })
+            .bg(if active { active_bg } else { p.card_bg })
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .truncate()
             .text_size(px(12.5))
             .text_color(if active { p.accent } else { p.ink })
             .font_weight(if active {
@@ -4729,7 +5036,7 @@ impl AuroraApp {
                 FontWeight::NORMAL
             })
             .cursor_pointer()
-            .hover(|s| s.bg(p.soft_accent))
+            .hover(move |s| s.bg(active_bg))
             .on_click(on_click)
             .child(label.into())
             .into_any_element()
@@ -4833,27 +5140,54 @@ impl AuroraApp {
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.accent)
                                     .child("🔐 云端 LLM 登录凭证"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(p.muted)
-                                    .child("独立 Profile 持久化"),
                             ),
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
-                            .flex_wrap()
+                            .flex_col()
                             .gap(px(7.0))
                             .children(self.sessions.iter().map(|item| {
                                 let pid = item.id;
-                                let has_data = item.has_session_data;
+                                let logged_in = item.logged_in;
                                 let label = item.label.clone();
                                 let enabled = self.settings.is_provider_enabled(pid);
+                                let login_control: AnyElement = if logged_in {
+                                    div()
+                                        .id(SharedString::from(format!("login-{}", item.id_str)))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .bg(p.card_bg.blend(p.with_alpha(p.accent, 0.06)))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.muted)
+                                        .opacity(0.68)
+                                        .cursor_default()
+                                        .child("已登录")
+                                        .into_any_element()
+                                } else {
+                                    self.mini_btn(
+                                        SharedString::from(format!("login-{}", item.id_str)),
+                                        "登录",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let mgr = this.wry_manager.clone();
+                                            let _ = WryProviderManager::open_login_window(
+                                                &mgr, pid, cx,
+                                            );
+                                            this.sessions =
+                                                this.wry_manager.borrow().get_sessions();
+                                            cx.notify();
+                                        }),
+                                    )
+                                };
                                 div()
-                                    .w(px(252.0))
-                                    .px(px(9.0))
+                                    .w_full()
+                                    .px(px(10.0))
                                     .py(px(7.0))
                                     .rounded(px(9.0))
                                     .bg(p.card_bg)
@@ -4862,10 +5196,12 @@ impl AuroraApp {
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(8.0))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_1()
+                                            .min_w_0()
                                             .items_center()
                                             .gap(px(6.0))
                                             .text_size(px(13.0))
@@ -4875,7 +5211,7 @@ impl AuroraApp {
                                                 div()
                                                     .size(px(6.0))
                                                     .rounded_full()
-                                                    .bg(if has_data {
+                                                    .bg(if logged_in {
                                                         rgb(0x22c55e)
                                                     } else {
                                                         rgb(0xf59e0b)
@@ -4886,7 +5222,9 @@ impl AuroraApp {
                                     .child(
                                         div()
                                             .flex()
+                                            .items_center()
                                             .gap(px(4.0))
+                                            .flex_shrink_0()
                                             .child(self.mini_btn(
                                                 SharedString::from(format!("toggle-{}", item.id_str)),
                                                 if enabled { "显示中" } else { "已隐藏" },
@@ -4914,29 +5252,16 @@ impl AuroraApp {
                                                     this.apply_settings_change(cx);
                                                 }),
                                             ))
-                                            .child(self.mini_btn(
-                                                SharedString::from(format!("login-{}", item.id_str)),
-                                                "登录",
-                                                false,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    let _ = this
-                                                        .wry_manager
-                                                        .borrow_mut()
-                                                        .open_login_window(pid, cx);
-                                                    this.sessions =
-                                                        this.wry_manager.borrow().get_sessions();
-                                                    cx.notify();
-                                                }),
-                                            ))
+                                            .child(login_control)
                                             .child(self.mini_btn(
                                                 SharedString::from(format!("clear-{}", item.id_str)),
                                                 "清除",
                                                 true,
                                                 cx.listener(move |this, _, _, cx| {
-                                                    let _ = this
-                                                        .wry_manager
-                                                        .borrow_mut()
-                                                        .clear_session(pid);
+                                                    let mgr = this.wry_manager.clone();
+                                                    let _ = WryProviderManager::clear_session(
+                                                        &mgr, pid, cx,
+                                                    );
                                                     this.sessions =
                                                         this.wry_manager.borrow().get_sessions();
                                                     cx.notify();
@@ -5027,7 +5352,7 @@ impl AuroraApp {
                             .text_color(p.soft_ink)
                             .child("服务地址"),
                     )
-                    .child(Input::new(&self.local_base_url_input))
+                    .child(Input::new(&self.local_base_url_input).bg(p.card_bg))
                     .child(
                         div()
                             .flex()
@@ -5084,37 +5409,64 @@ impl AuroraApp {
                         }
                         el.child(
                             div()
-                                .id("local-model-list")
-                                .max_h(px(110.0))
-                                .overflow_y_scroll()
+                                .id("local-model-list-wrap")
+                                .flex_shrink_0()
+                                .relative()
+                                .max_h(px(120.0))
+                                .w_full()
+                                .overflow_hidden()
+                                .occlude()
                                 .rounded(px(7.0))
                                 .border_1()
                                 .border_color(p.line)
                                 .bg(p.card_bg)
-                                .p(px(4.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .children(models.into_iter().enumerate().map(|(idx, m)| {
-                                    let active = m == self.settings.local_model;
-                                    let m_c = m.clone();
-                                    self.font_option_row(
-                                        SharedString::from(format!("lm-{idx}")),
-                                        m,
-                                        active,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.settings.local_model = m_c.clone();
-                                            this.local_model_input.update(cx, |s, cx| {
-                                                s.set_value(m_c.clone(), window, cx);
-                                            });
-                                            this.local_model_dropdown_open = false;
-                                            this.apply_settings_change(cx);
-                                        }),
-                                    )
-                                })),
+                                .shadow_sm()
+                                .child(
+                                    div()
+                                        .id("local-model-list")
+                                        .max_h(px(118.0))
+                                        .w_full()
+                                        .overflow_x_hidden()
+                                        .overflow_y_scroll()
+                                        .bg(p.card_bg)
+                                        .p(px(4.0))
+                                        .pr(px(12.0))
+                                        .track_scroll(&self.local_model_scroll_handle)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .when(models.is_empty(), |list| {
+                                            list.child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(6.0))
+                                                    .text_size(px(12.0))
+                                                    .text_color(p.muted)
+                                                    .child("暂无检测到模型，请点击刷新或在下方手动输入"),
+                                            )
+                                        })
+                                        .children(models.into_iter().enumerate().map(|(idx, m)| {
+                                            let active = m == self.settings.local_model;
+                                            let m_c = m.clone();
+                                            self.font_option_row(
+                                                SharedString::from(format!("lm-{idx}")),
+                                                m,
+                                                active,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.settings.local_model = m_c.clone();
+                                                    this.local_model_input.update(cx, |s, cx| {
+                                                        s.set_value(m_c.clone(), window, cx);
+                                                    });
+                                                    this.local_model_dropdown_open = false;
+                                                    this.apply_settings_change(cx);
+                                                }),
+                                            )
+                                        })),
+                                )
+                                .vertical_scrollbar(&self.local_model_scroll_handle),
                         )
                     })
-                    .child(Input::new(&self.local_model_input))
+                    .child(Input::new(&self.local_model_input).bg(p.card_bg))
                     .when(!ping_res.is_empty(), |el| {
                         el.child(
                             div()
@@ -5208,7 +5560,12 @@ impl AuroraApp {
                                             }),
                                     )
                                     .when_some(tpl_input, |el, input_ent| {
-                                        el.child(Input::new(&input_ent).h(px(138.0)).flex_shrink_0())
+                                        el.child(
+                                            Input::new(&input_ent)
+                                                .bg(p.card_bg)
+                                                .h(px(138.0))
+                                                .flex_shrink_0(),
+                                        )
                                     })
                             })),
                     )
@@ -5217,8 +5574,13 @@ impl AuroraApp {
                             .flex()
                             .flex_col()
                             .gap(px(7.0))
-                            .child(Input::new(&self.new_cmd_label_input))
-                            .child(Input::new(&self.new_cmd_template_input).h(px(96.0)).flex_shrink_0())
+                            .child(Input::new(&self.new_cmd_label_input).bg(p.card_bg))
+                            .child(
+                                Input::new(&self.new_cmd_template_input)
+                                    .bg(p.card_bg)
+                                    .h(px(96.0))
+                                    .flex_shrink_0(),
+                            )
                             .child(
                                 div()
                                     .id("add-cmd-btn")

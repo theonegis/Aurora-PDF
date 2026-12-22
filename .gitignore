@@ -1,5 +1,32 @@
-.DS_Store
+# Rust / Cargo 编译目录与临时文件
 /target/
+target/
+*.rs.bk
+*.pdb
+
+# 打包过程目录与跨平台构建产物目录
+/dist/
+/build/
+/out/
+/release/
+deb-stage/
+deb-work/
+debian/
+
+# 安装包与构建产物文件
+*.deb
+*.rpm
+*.AppImage
+*.dmg
+*.pkg
+*.msi
+*.nsis
+*.app/
+*.exe
+
+# 系统 / 编辑器 / 本地工具目录
+.DS_Store
+Thumbs.db
 .workbuddy/
 # 不提交第三方库源码副本（统一使用 crates.io 原版依赖）
 /vendor/
