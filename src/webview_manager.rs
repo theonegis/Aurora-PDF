@@ -705,9 +705,68 @@ mod x11_dock {
 
     impl X11DockState {
         fn register(dock: &Rc<RefCell<Self>>) {
+            // GTK 浮窗获得焦点时，窗口管理器会把命令发给它。
+            let window = dock.borrow().gtk_window.clone();
+            let weak = Rc::downgrade(dock);
+            window.connect_delete_event(move |_, _| {
+                if let Some(dock) = weak.upgrade() {
+                    // 主动销毁时 close() 已持有可变借用。
+                    if let Ok(dock) = dock.try_borrow() {
+                        if !dock.closed {
+                            let delete = intern_atom(&dock.conn, b"WM_DELETE_WINDOW");
+                            dock.send_parent_command(b"WM_PROTOCOLS", [delete, 0, 0, 0, 0], false);
+                            return gtk::glib::Propagation::Stop;
+                        }
+                    }
+                }
+                gtk::glib::Propagation::Proceed
+            });
+            let weak = Rc::downgrade(dock);
+            window.connect_window_state_event(move |window, event| {
+                let entered = event.changed_mask() & event.new_window_state();
+                if let Some(dock) = weak.upgrade() {
+                    if let Ok(dock) = dock.try_borrow() {
+                        if !dock.closed && dock.parent_visible && dock.desired_visible {
+                            if entered.contains(gdk::WindowState::MAXIMIZED) {
+                                window.unmaximize();
+                                let vert = intern_atom(&dock.conn, b"_NET_WM_STATE_MAXIMIZED_VERT");
+                                let horz = intern_atom(&dock.conn, b"_NET_WM_STATE_MAXIMIZED_HORZ");
+                                // EWMH ADD，重复通知不会反转主窗口状态。
+                                dock.send_parent_command(b"_NET_WM_STATE", [1, vert, horz, 1, 0], true);
+                            } else if entered.contains(gdk::WindowState::ICONIFIED)
+                                && is_parent_viewable(
+                                    &dock.conn,
+                                    dock.parent_xid,
+                                    dock.wm_state_atom,
+                                    dock.wm_state_hidden_atom,
+                                )
+                            {
+                                // ICCCM IconicState
+                                dock.send_parent_command(b"WM_CHANGE_STATE", [3, 0, 0, 0, 0], true);
+                            }
+                        }
+                    }
+                }
+                gtk::glib::Propagation::Proceed
+            });
             ACTIVE_DOCKS.with(|list| {
                 list.borrow_mut().push(Rc::downgrade(dock));
             });
+        }
+
+        fn send_parent_command(&self, name: &[u8], data: [u32; 5], via_wm: bool) {
+            let (target, mask) = if via_wm {
+                (
+                    self.root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                )
+            } else {
+                (self.parent_xid, EventMask::NO_EVENT)
+            };
+            let msg =
+                xproto::ClientMessageEvent::new(32, self.parent_xid, intern_atom(&self.conn, name), data);
+            let _ = self.conn.send_event(false, target, mask, msg);
+            let _ = self.conn.flush();
         }
 
         fn apply_no_shadow_hints(&self) {
@@ -788,6 +847,9 @@ mod x11_dock {
             }
             let should_show = self.desired_visible && self.parent_visible;
             if should_show {
+                if !self.gtk_window.is_visible() {
+                    self.gtk_window.deiconify();
+                }
                 if let Some(rect) = self.compute_gtk_screen_rect() {
                     self.move_resize_gtk(rect, !self.gtk_window.is_visible());
                 } else if !self.gtk_window.is_visible() {
@@ -1210,6 +1272,13 @@ mod win32_dock {
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
     const RGN_OR: i32 = 2;
+    const GW_OWNER: u32 = 4;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_CLOSE: usize = 0xf060;
+    const SC_MINIMIZE: usize = 0xf020;
+    const SC_MAXIMIZE: usize = 0xf030;
+    const SC_RESTORE: usize = 0xf120;
     const WM_ERASEBKGND: u32 = 0x0014;
 
     #[repr(C)]
@@ -1254,6 +1323,8 @@ mod win32_dock {
             param: *const std::ffi::c_void,
         ) -> isize;
         fn DestroyWindow(hwnd: isize) -> i32;
+        fn GetWindow(hwnd: isize, cmd: u32) -> isize;
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
         fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn SetWindowPos(
             hwnd: isize,
@@ -1292,6 +1363,17 @@ mod win32_dock {
         wparam: usize,
         lparam: isize,
     ) -> isize {
+        // WebView 宿主有独立 HWND。将系统窗口命令交给阅读器处理，保留关闭确认。
+        if msg == WM_CLOSE
+            || (msg == WM_SYSCOMMAND
+                && matches!(wparam & 0xfff0, SC_CLOSE | SC_MINIMIZE | SC_MAXIMIZE | SC_RESTORE))
+        {
+            let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+            if owner != 0 {
+                unsafe { PostMessageW(owner, msg, wparam, lparam) };
+                return 0;
+            }
+        }
         if msg == WM_ERASEBKGND {
             return 1;
         }

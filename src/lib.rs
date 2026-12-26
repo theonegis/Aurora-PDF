@@ -9,7 +9,9 @@ mod ofd_engine;
 pub mod pdf_engine;
 pub mod webview_manager;
 
-use app_view::{init_keybindings, AuroraApp, QuitAction};
+use app_view::{init_keybindings, AuroraApp};
+#[cfg(target_os = "macos")]
+use app_view::QuitAction;
 use assets::AuroraAssets;
 use gpui::{
     px, size, App, AppContext, Application, Bounds, Focusable, TitlebarOptions,
@@ -46,13 +48,6 @@ pub fn run() {
 
             gpui_component::init(cx);
             init_keybindings(cx);
-
-            cx.on_window_closed(|cx| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
 
             let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
             let options = WindowOptions {
@@ -99,22 +94,124 @@ pub fn run() {
                 })
                 .expect("failed to open AuroraPDF main window");
 
+            // 独立登录窗口不应在阅读器关闭后继续维持应用进程。
+            cx.on_window_closed(move |cx| {
+                if !cx.windows().contains(&main_window.into()) {
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            #[cfg(target_os = "macos")]
             cx.on_action(move |_: &QuitAction, cx| {
-                let _ = main_window.update(cx, |root, window, cx| {
-                    if let Ok(app) = root.view().clone().downcast::<AuroraApp>() {
-                        if app.update(cx, |app, cx| app.should_close_window(cx)) {
-                            window.remove_window();
+                // GPUI 在分发快捷键时暂时取出了当前窗口。等分发结束再访问主窗口。
+                cx.defer(move |cx| {
+                    if let Err(error) = main_window.update(cx, |root, window, cx| {
+                        if let Ok(app) = root.view().clone().downcast::<AuroraApp>() {
+                            if app.update(cx, |app, cx| app.should_close_window(cx)) {
+                                window.remove_window();
+                            } else {
+                                window.activate_window();
+                            }
                         }
+                    }) {
+                        eprintln!("退出时无法访问主窗口：{error}");
                     }
                 });
             });
 
             #[cfg(target_os = "macos")]
-            cx.set_menus(vec![gpui::Menu {
-                name: "AuroraPDF".into(),
-                items: vec![gpui::MenuItem::action("退出 AuroraPDF", QuitAction)],
-            }]);
+            install_macos_menus(cx);
 
             cx.activate(true);
         });
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_menus(cx: &mut App) {
+    use app_view::{
+        CloseDocumentAction, OpenDocumentAction, SaveAnnotationsAction, ToggleCaptureAction,
+        ToggleSearchAction,
+    };
+    use gpui::{Menu, MenuItem};
+    use objc2::{sel, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSEventModifierFlags as Flags, NSMenuItem};
+    use objc2_foundation::{ns_string, NSString};
+
+    let mtm = MainThreadMarker::new().expect("menu setup requires the main thread");
+    // 默认键只属于菜单。AppKit 负责应用用户改键，GPUI 不再抢先匹配原组合。
+    NSMenuItem::setUsesUserKeyEquivalents(true, mtm);
+    cx.set_menus(vec![
+        Menu {
+            name: "AuroraPDF".into(),
+            items: vec![MenuItem::action("退出 AuroraPDF", QuitAction)],
+        },
+        Menu {
+            name: "文件".into(),
+            items: vec![
+                MenuItem::action("打开…", OpenDocumentAction),
+                MenuItem::action("关闭标签页", CloseDocumentAction),
+                MenuItem::action("保存批注", SaveAnnotationsAction),
+                MenuItem::action("查找", ToggleSearchAction),
+                MenuItem::action("切换截图", ToggleCaptureAction),
+            ],
+        },
+        Menu {
+            name: "窗口".into(),
+            items: vec![],
+        },
+    ]);
+
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(bar) = app.mainMenu() else { return };
+    for (index, title, key, modifiers) in [
+        (0, "退出 AuroraPDF", "q", Flags::Command),
+        (1, "打开…", "o", Flags::Command),
+        (1, "关闭标签页", "w", Flags::Command),
+        (1, "保存批注", "s", Flags::Command),
+        (1, "查找", "f", Flags::Command),
+        (1, "切换截图", "a", Flags::Command | Flags::Shift),
+    ] {
+        if let Some(item) = bar
+            .itemAtIndex(index)
+            .and_then(|item| item.submenu())
+            .and_then(|menu| menu.itemWithTitle(&NSString::from_str(title)))
+        {
+            item.setKeyEquivalent(&NSString::from_str(key));
+            item.setKeyEquivalentModifierMask(modifiers);
+        }
+    }
+
+    if let Some(menu) = bar
+        .itemWithTitle(ns_string!("窗口"))
+        .and_then(|item| item.submenu())
+    {
+        // 交给响应链中的当前窗口，performClose: 会经过窗口的批注检查。
+        for (title, action, key, modifiers) in [
+            (
+                "关闭窗口",
+                sel!(performClose:),
+                "w",
+                Flags::Command | Flags::Shift,
+            ),
+            ("最小化", sel!(performMiniaturize:), "m", Flags::Command),
+            ("缩放", sel!(performZoom:), "", Flags::empty()),
+            (
+                "切换全屏",
+                sel!(toggleFullScreen:),
+                "f",
+                Flags::Command | Flags::Control,
+            ),
+        ] {
+            let item = unsafe {
+                menu.addItemWithTitle_action_keyEquivalent(
+                    &NSString::from_str(title),
+                    Some(action),
+                    &NSString::from_str(key),
+                )
+            };
+            item.setKeyEquivalentModifierMask(modifiers);
+        }
+        app.setWindowsMenu(Some(&menu));
+    }
 }

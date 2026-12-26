@@ -80,30 +80,16 @@ const FALLBACK_SYSTEM_FONTS: &[&str] = &[
 
 pub fn init_keybindings(cx: &mut App) {
     cx.bind_keys([
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-o", OpenDocumentAction, Some(CONTEXT_NAME)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-o", OpenDocumentAction, Some(CONTEXT_NAME)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-w", CloseDocumentAction, Some(CONTEXT_NAME)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-w", CloseDocumentAction, Some(CONTEXT_NAME)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-f", ToggleSearchAction, Some(CONTEXT_NAME)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-f", ToggleSearchAction, Some(CONTEXT_NAME)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-a", ToggleCaptureAction, Some(CONTEXT_NAME)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-a", ToggleCaptureAction, Some(CONTEXT_NAME)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-s", SaveAnnotationsAction, Some(CONTEXT_NAME)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-s", SaveAnnotationsAction, Some(CONTEXT_NAME)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-q", QuitAction, None),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-q", QuitAction, None),
         KeyBinding::new("escape", EscapeAction, Some(CONTEXT_NAME)),
     ]);
 }
@@ -2191,8 +2177,10 @@ impl AuroraApp {
                 "关闭",
                 WindowControlArea::Close,
                 true,
-                Some(Box::new(cx.listener(|_, _, window: &mut Window, _| {
-                    window.remove_window()
+                Some(Box::new(cx.listener(|this, _, window: &mut Window, cx| {
+                    if this.should_close_window(cx) {
+                        window.remove_window();
+                    }
                 }))),
             ))
             .into_any_element()
