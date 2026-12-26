@@ -365,6 +365,7 @@ pub struct AuroraApp {
     search_query: String,
     split_ratio: f32,
     settings_tab: Option<SettingsTab>,
+    llm_panel_open: bool,
     annotation_list_open: bool,
     annotation_menu: Option<(AnnotationMenu, Pixels)>,
     note_editor: Option<NoteEditor>,
@@ -618,6 +619,7 @@ impl AuroraApp {
             search_query: String::new(),
             split_ratio: 0.56,
             settings_tab: None,
+            llm_panel_open: false,
             annotation_list_open: false,
             annotation_menu: None,
             note_editor: None,
@@ -944,7 +946,7 @@ impl AuroraApp {
     }
 
     fn right_panel_open(&self) -> bool {
-        !self.settings.hide_ai_panel || self.annotation_list_open
+        self.llm_panel_open || self.annotation_list_open
     }
 
     pub(super) fn set_ai_panel_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
@@ -960,9 +962,9 @@ impl AuroraApp {
                 self.dragging_split = false;
             }
         }
-        if self.settings.hide_ai_panel != hidden {
-            self.settings.hide_ai_panel = hidden;
-            save_settings(&self.settings);
+        let open = !hidden;
+        if self.llm_panel_open != open {
+            self.llm_panel_open = open;
             changed = true;
         }
         if changed {
@@ -971,7 +973,7 @@ impl AuroraApp {
     }
 
     fn toggle_llm_panel(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.hide_ai_panel && !self.annotation_list_open {
+        if self.llm_panel_open && !self.annotation_list_open {
             self.set_ai_panel_hidden(true, cx);
         } else {
             self.annotation_list_open = false;
@@ -1672,7 +1674,7 @@ impl AuroraApp {
         let is_fixed = active_doc.is_some_and(OpenDocState::is_fixed);
         let is_ofd = active_doc.is_some_and(OpenDocState::is_ofd);
         let searchable = is_fixed && !is_ofd;
-        let llm_panel_open = !self.settings.hide_ai_panel && !self.annotation_list_open;
+        let llm_panel_open = self.llm_panel_open && !self.annotation_list_open;
         let annotations_panel_open = self.annotation_list_open;
 
         let left_pad = if cfg!(target_os = "macos") {
@@ -5862,7 +5864,7 @@ impl Render for AuroraApp {
         let right_panel_open = self.right_panel_open();
         let right_panel: Option<AnyElement> = if self.annotation_list_open {
             Some(self.render_annotations_panel(cx))
-        } else if !self.settings.hide_ai_panel {
+        } else if self.llm_panel_open {
             Some(self.render_ai_workspace(maximized, cx).into_any_element())
         } else {
             None

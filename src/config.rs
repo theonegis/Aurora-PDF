@@ -221,8 +221,6 @@ pub struct AppSettings {
     pub epub_paper: EpubPaperTheme,
     pub epub_layout: EpubLayoutMode,
     pub active_provider: ProviderId,
-    #[serde(default)]
-    pub hide_ai_panel: bool,
     /// 右侧 LLM 面板中显示的云端模型。旧配置缺字段时默认全部开启。
     #[serde(default = "default_enabled_providers")]
     pub enabled_providers: Vec<ProviderId>,
@@ -306,7 +304,6 @@ impl Default for AppSettings {
             epub_paper: EpubPaperTheme::Cyan,
             epub_layout: EpubLayoutMode::Flow,
             active_provider: ProviderId::Deepseek,
-            hide_ai_panel: false,
             enabled_providers: default_enabled_providers(),
             context_commands: default_context_commands(),
             local_kind: LocalEndpointKind::Ollama,
@@ -584,7 +581,6 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.theme = ThemeId::Purple;
         settings.epub_font_size = 19.0;
-        settings.hide_ai_panel = true;
         settings.set_provider_enabled(ProviderId::Doubao, false);
         let json = serde_json::to_string(&settings).unwrap();
         let back: AppSettings = serde_json::from_str(&json).unwrap();
@@ -595,13 +591,14 @@ mod tests {
         assert_eq!(back.visible_providers().len(), 4);
 
         let mut previous_settings = serde_json::to_value(&settings).unwrap();
-        previous_settings.as_object_mut().unwrap().remove("hideAiPanel");
+        assert!(previous_settings.get("hideAiPanel").is_none());
+        previous_settings["hideAiPanel"] = serde_json::json!(false);
         previous_settings
             .as_object_mut()
             .unwrap()
             .remove("enabledProviders");
         let back: AppSettings = serde_json::from_value(previous_settings).unwrap();
-        assert!(!back.hide_ai_panel);
+        assert_eq!(back.theme, ThemeId::Purple);
         // 旧配置缺字段时默认全部云端模型开启。
         assert_eq!(back.enabled_providers, ProviderId::CLOUD.to_vec());
         assert!(back.is_provider_enabled(ProviderId::Doubao));
