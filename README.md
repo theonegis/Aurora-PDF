@@ -135,9 +135,9 @@ cat <<'EOF' > "$APP_DIR/Contents/Info.plist"
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>1.0.0</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.0</string>
+	<string>1.0.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -168,7 +168,7 @@ codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
 ```bash
 DMG_STAGE="target/release/bundle/macos/dmg-stage"
-rm -rf "$DMG_STAGE" target/release/bundle/macos/AuroraPDF-0.1.0.dmg
+rm -rf "$DMG_STAGE" target/release/bundle/macos/AuroraPDF-1.0.0.dmg
 mkdir -p "$DMG_STAGE"
 cp -R "$APP_DIR" "$DMG_STAGE/"
 ln -s /Applications "$DMG_STAGE/Applications"
@@ -176,7 +176,7 @@ ln -s /Applications "$DMG_STAGE/Applications"
 hdiutil create -volname "AuroraPDF" \
   -srcfolder "$DMG_STAGE" \
   -ov -format UDZO \
-  target/release/bundle/macos/AuroraPDF-0.1.0.dmg
+  target/release/bundle/macos/AuroraPDF-1.0.0.dmg
 ```
 
 ---
@@ -204,7 +204,7 @@ cargo install cargo-wix
 cargo wix init   # 首次生成 wix\main.wxs（可引用 assets\icons\icon.ico 作为图标）
 # 在 main.wxs 中将 pdfium.dll 和 PDFium-LICENSES.txt 与 exe 安装到同一目录
 cargo wix --nocapture
-# 产物路径：target\wix\aurora-pdf-0.1.0-x86_64.msi
+# 产物路径：target\wix\aurora-pdf-1.0.0-x86_64.msi
 ```
 
 > 安装包须同时包含可执行文件、同架构的 `pdfium.dll` 和 `PDFium-LICENSES.txt`。
@@ -237,7 +237,7 @@ cargo build --release --locked
 ```bash
 cargo install cargo-deb
 cargo deb
-# 产物路径：target/debian/aurora-pdf_0.1.0_amd64.deb（或 arm64）
+# 产物路径：target/debian/aurora-pdf_1.0.0_amd64.deb（或 arm64）
 ```
 
 3. **（可选）制作通用 `.AppImage`**：

@@ -1,6 +1,6 @@
 [package]
 name = "aurora-pdf"
-version = "0.1.0"
+version = "1.0.0"
 description = "Cross-platform AI-powered PDF, OFD & EPUB reader built with GPUI + Wry"
 authors = ["Zhenyu Tan <614106917@qq.com>"]
 edition = "2021"

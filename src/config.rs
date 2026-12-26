@@ -18,7 +18,7 @@ pub struct AuthorInfo {
 
 pub const AUTHOR_INFO: AuthorInfo = AuthorInfo {
     app_name: "AuroraPDF",
-    version: "0.1.0",
+    version: env!("CARGO_PKG_VERSION"),
     author: "TheOneGIS (Zhenyu Tan)",
     contact: "614106917@qq.com",
     homepage: "https://theonegis.github.io",
