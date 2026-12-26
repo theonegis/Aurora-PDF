@@ -61,3 +61,15 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSData", "NSString", "NSArray"] }
 core-graphics = "0.24.0"
 
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+pdfium-render = { version = "=0.9.8", default-features = false, features = ["pdfium_8179", "thread_safe"] }
+
+[package.metadata.deb]
+assets = [
+    ["target/release/aurora-pdf", "usr/bin/aurora-pdf-bin", "755"],
+    ["packaging/aurora-pdf", "usr/bin/aurora-pdf", "755"],
+    ["target/release/libpdfium.so", "usr/lib/aurora-pdf/libpdfium.so", "644"],
+    ["target/release/PDFium-LICENSES.txt", "usr/share/doc/aurora-pdf/PDFium-LICENSES.txt", "644"],
+    ["packaging/aurora-pdf.desktop", "usr/share/applications/aurora-pdf.desktop", "644"],
+    ["assets/icons/icon.png", "usr/share/icons/hicolor/256x256/apps/aurora-pdf.png", "644"],
+]

@@ -26,7 +26,7 @@
 ## 软件特色功能
 
 ### 1. 原生高性能 PDF、OFD 和 EPUB 阅读
-- **原生渲染**：基于 Rust + GPUI 原生 GPU 渲染，启动迅速、内存占用低；macOS 端直接调用系统原生 `PDFKit`，零第三方动态库依赖。
+- **原生渲染**：基于 Rust + GPUI 原生 GPU 渲染，启动迅速、内存占用低；macOS 使用系统 PDFKit 和 Core Graphics，Windows、Linux 通过 Rust 直接调用原生 PDFium。PDF 页面由 GPUI 显示，WebView 仅用于云端 AI。
 - **OFD 版式文档**：通过打开文件按钮或 `⌘O` / `Ctrl+O` 选择 `.ofd` 文件。支持连续翻页、缩放、适合页面、缩略图和内置大纲跳转。没有大纲时可使用书签或缩略图。第一阶段暂未提供 OFD 划词、搜索、签章验证。
 - **高效阅读辅助**：支持多文档标签页、PDF 大纲目录与缩略图导航、关键词搜索（`⌘F` / `Ctrl+F`）、适合页面自适应缩放。
 - **流畅手势与窗口交互**：
@@ -70,6 +70,9 @@
 git clone <your-repo-url>
 cd AuroraPDF
 
+# Windows / Linux 开发和测试前执行一次。macOS 跳过此步。
+python3 packaging/fetch_pdfium.py
+
 # 开发模式运行
 cargo run
 
@@ -81,7 +84,13 @@ cargo test
 
 ## 编译不同平台安装包
 
-> **跨平台后端说明**：当前版本在 **macOS** 上具备完整的原生 `PDFKit` 渲染、划词与双指捏合缩放支持；**Windows** 与 **Linux** 可原生编译运行 GPUI 界面、EPUB 阅读、批注与 AI 伴读功能，其 PDF 渲染后端目前为占位实现（后续计划接入 PDFium）。
+### PDFium 运行库（Windows 和 Linux）
+
+`packaging/fetch_pdfium.py` 使用 Python 3 标准库，从固定版本的 [pypdfium2 5.16.0](https://pypi.org/project/pypdfium2/5.16.0/) 分发包提取原生库及许可文件，校验 SHA-256。应用运行时直接加载本地动态库，无需 Python、浏览器或网络。支持 Windows 和 glibc Linux 的 x64、ARM64 构建。交叉打包可指定 `--target windows-arm64` 等参数，并用 `--out` 指向可执行文件目录。
+
+默认从可执行文件同目录加载 `pdfium.dll` 或 `libpdfium.so`。Linux 也支持相对可执行文件目录的 `../lib/aurora-pdf/`。可通过 `AURORA_PDFIUM_PATH` 指定可信动态库的绝对文件路径，重启后生效。开发版和发布版使用不同目录。运行库加载失败时，PDF 打开对话会提示原因，OFD 与 EPUB 可继续使用。
+
+可在 GitHub Actions 手动运行 **Native PDF tests**，分别在 Windows、Linux、macOS 运行测试。
 
 ### macOS（打包 `.app` 与 `.dmg`）
 
@@ -182,8 +191,9 @@ hdiutil create -volname "AuroraPDF" \
 1. **编译 Release 可执行文件**：
 
 ```powershell
-cargo build --release
-# 产物路径：target\release\aurora-pdf.exe
+python packaging/fetch_pdfium.py --out target/release
+cargo build --release --locked
+Compress-Archive -Path target/release/aurora-pdf.exe,target/release/pdfium.dll,target/release/PDFium-LICENSES.txt -DestinationPath target/AuroraPDF-Windows.zip -Force
 ```
 
 2. **打包为 `.msi` 安装包（使用 `cargo-wix`）**：
@@ -192,11 +202,12 @@ cargo build --release
 # 首次需安装 WiX Toolset 与 cargo-wix
 cargo install cargo-wix
 cargo wix init   # 首次生成 wix\main.wxs（可引用 assets\icons\icon.ico 作为图标）
+# 在 main.wxs 中将 pdfium.dll 和 PDFium-LICENSES.txt 与 exe 安装到同一目录
 cargo wix --nocapture
 # 产物路径：target\wix\aurora-pdf-0.1.0-x86_64.msi
 ```
 
-> 也可直接使用 [Inno Setup](https://jrsoftware.org/isinfo.php) 将 `target\release\aurora-pdf.exe` 与 `assets\icons\icon.ico` 打包为单文件 `.exe` 安装程序。
+> 安装包须同时包含可执行文件、同架构的 `pdfium.dll` 和 `PDFium-LICENSES.txt`。
 
 ---
 
@@ -216,7 +227,8 @@ sudo apt install -y \
 1. **编译 Release 可执行文件**：
 
 ```bash
-cargo build --release
+python3 packaging/fetch_pdfium.py --out target/release
+cargo build --release --locked
 # 产物路径：target/release/aurora-pdf
 ```
 
@@ -234,6 +246,8 @@ cargo deb
 ```bash
 mkdir -p AppDir/usr/bin AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/applications
 cp target/release/aurora-pdf AppDir/usr/bin/aurora-pdf
+mkdir -p AppDir/usr/lib/aurora-pdf
+cp target/release/libpdfium.so target/release/PDFium-LICENSES.txt AppDir/usr/lib/aurora-pdf/
 cp assets/icons/icon.png AppDir/usr/share/icons/hicolor/256x256/apps/aurora-pdf.png
 
 cat <<'EOF' > AppDir/usr/share/applications/aurora-pdf.desktop

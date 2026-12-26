@@ -52,8 +52,9 @@ pub struct RenderedPageBitmap {
     pub bgra: Arc<Vec<u8>>,
 }
 
+#[derive(Clone)]
 enum Backend {
-    Pdf(Vec<u8>),
+    Pdf(Arc<platform::Source>),
     Ofd(Arc<std::sync::Mutex<OfdBackend>>),
 }
 
@@ -67,18 +68,23 @@ pub(crate) struct RasterKey {
     thumbnail: bool,
 }
 
-pub(crate) struct OfdJob {
-    source: Arc<std::sync::Mutex<OfdBackend>>,
+pub(crate) struct RasterJob {
+    source: Backend,
     key: RasterKey,
     dpi: f64,
 }
 
-impl OfdJob {
+impl RasterJob {
     pub fn render(&self) -> BitmapResult {
-        self.source
-            .lock()
-            .map_err(|_| "OFD 渲染器不可用".to_string())?
-            .render(self.key.page, self.dpi)
+        match &self.source {
+            Backend::Pdf(source) => {
+                platform::rasterize_page(source, self.key.page, self.key.width, self.key.height)
+            }
+            Backend::Ofd(source) => source
+                .lock()
+                .map_err(|_| "OFD 渲染器不可用".to_string())?
+                .render(self.key.page, self.dpi),
+        }
     }
 }
 
@@ -122,9 +128,9 @@ impl FixedDocumentHandle {
 
     /// Parses a PDF byte buffer and loads page dimensions, outline bookmarks, and searchable text.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
-        let parsed = platform::inspect_pdf(&bytes)?;
+        let (source, parsed) = platform::open(bytes)?;
         Ok(Self {
-            backend: Backend::Pdf(bytes),
+            backend: Backend::Pdf(Arc::new(source)),
             num_pages: parsed.num_pages,
             page_sizes: parsed.page_sizes,
             outline: parsed.outline,
@@ -206,18 +212,15 @@ impl FixedDocumentHandle {
         cache.insert(key, result);
     }
 
-    fn ofd_job(&self, key: RasterKey) -> Option<OfdJob> {
-        let Backend::Ofd(source) = &self.backend else {
-            return None;
-        };
+    fn raster_job(&self, key: RasterKey) -> RasterJob {
         let size = self.page_size(key.page);
         let scale =
             (key.width as f64 / size.width as f64).min(key.height as f64 / size.height as f64);
-        Some(OfdJob {
-            source: source.clone(),
+        RasterJob {
+            source: self.backend.clone(),
             key,
             dpi: 72.0 * scale,
-        })
+        }
     }
 
     // One outstanding job per document. Re-evaluate the viewport after each
@@ -225,7 +228,7 @@ impl FixedDocumentHandle {
     pub(crate) fn view_bitmap(
         &mut self,
         key: RasterKey,
-        next: &mut Option<OfdJob>,
+        next: &mut Option<RasterJob>,
     ) -> Option<BitmapResult> {
         let cache = if key.thumbnail {
             &self.thumb_cache
@@ -235,24 +238,28 @@ impl FixedDocumentHandle {
         if let Some(cached) = cache.get(&key) {
             return Some(cached.clone());
         }
+        #[cfg(target_os = "macos")]
         if let Backend::Pdf(bytes) = &self.backend {
             let result = platform::rasterize_page(bytes, key.page, key.width, key.height);
             self.cache(key, result.clone());
             return Some(result);
         }
         if !self.rendering {
-            *next = self.ofd_job(key);
+            *next = Some(self.raster_job(key));
             self.rendering = true;
         }
         None
     }
 
-    pub(crate) fn finish_job(&mut self, job: &OfdJob, result: BitmapResult) {
-        if let Backend::Ofd(source) = &self.backend {
-            if Arc::ptr_eq(source, &job.source) {
-                self.rendering = false;
-                self.cache(job.key, result);
-            }
+    pub(crate) fn finish_job(&mut self, job: &RasterJob, result: BitmapResult) {
+        let matches = match (&self.backend, &job.source) {
+            (Backend::Pdf(a), Backend::Pdf(b)) => Arc::ptr_eq(a, b),
+            (Backend::Ofd(a), Backend::Ofd(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if matches {
+            self.rendering = false;
+            self.cache(job.key, result);
         }
     }
 
@@ -261,7 +268,7 @@ impl FixedDocumentHandle {
         if let Some(result) = self.view_bitmap(key, &mut next) {
             return result;
         }
-        let job = next.ok_or_else(|| "正在渲染 OFD，请稍后重试".to_string())?;
+        let job = next.ok_or_else(|| "正在渲染页面，请稍后重试".to_string())?;
         let result = job.render();
         self.finish_job(&job, result.clone());
         result
@@ -307,7 +314,7 @@ impl FixedDocumentHandle {
         norm_rect: NormRect,
         zoom: f32,
     ) -> Result<String, String> {
-        let bitmap = if self.is_ofd() {
+        let bitmap = if self.is_ofd() || self.rendering {
             // Reuse the displayed raster while the worker prefetches other pages.
             self.page_cache.iter()
                 .filter(|(key, result)| key.page == page_number && result.is_ok())
@@ -371,6 +378,13 @@ pub(crate) fn bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Re
         height,
         bgra: shared_bgra,
     }
+}
+
+struct ParsedPdfMeta {
+    pub num_pages: usize,
+    pub page_sizes: Vec<PageSize>,
+    pub outline: Vec<PdfOutlineNode>,
+    pub page_texts: Vec<String>,
 }
 
 #[cfg(target_os = "macos")]
@@ -465,11 +479,11 @@ mod platform {
         fn objc_msgSend();
     }
 
-    pub(super) struct ParsedPdfMeta {
-        pub num_pages: usize,
-        pub page_sizes: Vec<PageSize>,
-        pub outline: Vec<PdfOutlineNode>,
-        pub page_texts: Vec<String>,
+    pub(super) type Source = Vec<u8>;
+
+    pub(super) fn open(bytes: Vec<u8>) -> Result<(Source, ParsedPdfMeta), String> {
+        let meta = inspect_pdf(&bytes)?;
+        Ok((bytes, meta))
     }
 
     unsafe fn cls(name: &str) -> *mut c_void {
@@ -991,99 +1005,132 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    use super::*;
-
-    pub(super) struct ParsedPdfMeta {
-        pub num_pages: usize,
-        pub page_sizes: Vec<PageSize>,
-        pub outline: Vec<PdfOutlineNode>,
-        pub page_texts: Vec<String>,
-    }
-
-    pub(super) fn inspect_pdf(bytes: &[u8]) -> Result<ParsedPdfMeta, String> {
-        if !bytes.starts_with(b"%PDF") {
-            return Err("无效的 PDF 文件头".into());
-        }
-        Ok(ParsedPdfMeta {
-            num_pages: 1,
-            page_sizes: vec![PageSize::default()],
-            outline: Vec::new(),
-            page_texts: vec![String::new()],
-        })
-    }
-
-    pub(super) fn rasterize_page(
-        _bytes: &[u8],
-        _page_number: usize,
-        width: u32,
-        height: u32,
-    ) -> Result<RenderedPageBitmap, String> {
-        let buf = vec![255u8; (width * height * 4) as usize];
-        Ok(bgra_to_render_image(width, height, buf))
-    }
-
-    pub(super) fn select_text_between_points(
-        _bytes: &[u8],
-        _page_number: usize,
-        _start_norm: (f32, f32),
-        _end_norm: (f32, f32),
-    ) -> Option<PdfTextSelection> {
-        None
-    }
-
-    pub(super) fn select_text_in_rect(
-        _bytes: &[u8],
-        _page_number: usize,
-        _norm_rect: NormRect,
-    ) -> Option<PdfTextSelection> {
-        None
-    }
-}
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[path = "pdfium_backend.rs"]
+mod platform;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sample_pdf_bytes() -> Vec<u8> {
-        b"%PDF-1.4
-1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj
-2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj
-3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>endobj
-4 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>endobj
-5 0 obj<< /Length 48 >>stream
-BT /F1 16 Tf 30 340 Td (Hello AuroraPDF World) Tj ET
-endstream
-endobj
-xref
-0 6
-0000000000 65535 f 
-0000000009 00000 n 
-0000000058 00000 n 
-0000000115 00000 n 
-0000000241 00000 n 
-0000000309 00000 n 
-trailer<< /Size 6 /Root 1 0 R >>
-startxref
-407
-%%EOF
-"
-        .to_vec()
+        use std::fmt::Write;
+        let stream =
+            |data: &str| format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 /Resources << /Font << /F1 4 0 R >> >> >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 5 0 R >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            stream("BT /F1 16 Tf 30 340 Td (Hello AuroraPDF World) Tj ET"),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 320] /Rotate 90 /Contents 7 0 R >>".into(),
+            stream("1 0 0 rg 60 110 80 100 re f 0 g BT /F1 14 Tf 20 280 Td (Second Page) Tj ET"),
+            "<< /Type /Outlines /First 9 0 R /Last 9 0 R /Count 2 >>".into(),
+            "<< /Title (First) /Parent 8 0 R /Dest [3 0 R /Fit] /First 10 0 R /Last 10 0 R /Count 1 >>".into(),
+            "<< /Title (Rotated) /Parent 9 0 R /Dest [6 0 R /Fit] >>".into(),
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut xref = String::from("0000000000 65535 f \n");
+        for (i, object) in objects.iter().enumerate() {
+            writeln!(xref, "{:010} 00000 n ", pdf.len()).unwrap();
+            writeln!(pdf, "{} 0 obj\n{object}\nendobj", i + 1).unwrap();
+        }
+        let offset = pdf.len();
+        let size = objects.len() + 1;
+        writeln!(pdf, "xref\n0 {size}\n{xref}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{offset}\n%%EOF").unwrap();
+        pdf.into_bytes()
+    }
+
+    #[test]
+    fn navigates_outline_and_renders_rotated_color_page() {
+        let mut doc = PdfDocumentHandle::from_bytes(sample_pdf_bytes()).unwrap();
+        assert_eq!(doc.num_pages, 2);
+        assert_eq!(doc.search_pages("second"), vec![2]);
+        assert_eq!(doc.outline[0].page_number, Some(1));
+        assert_eq!(doc.outline[0].children[0].title, "Rotated");
+        assert_eq!(doc.outline[0].children[0].page_number, Some(2));
+        assert_eq!(
+            doc.page_size(2),
+            PageSize {
+                width: 320.,
+                height: 200.
+            }
+        );
+        let key = doc.page_key(2, 1., 1.);
+        let mut next = None;
+        let bitmap = doc
+            .view_bitmap(key, &mut next)
+            .unwrap_or_else(|| {
+                let job = next.take().unwrap();
+                let (job, result) = std::thread::spawn(move || {
+                    let result = job.render();
+                    (job, result)
+                })
+                .join()
+                .unwrap();
+                doc.finish_job(&job, result);
+                doc.view_bitmap(key, &mut next).unwrap()
+            })
+            .unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (320, 200));
+        for image in [bitmap, doc.render_thumbnail(2).unwrap()] {
+            let at = ((image.height / 2 * image.width + image.width / 2) * 4) as usize;
+            let pixel = &image.bgra[at..at + 4];
+            assert!(
+                pixel[2] > 230 && pixel[1] < 25 && pixel[0] < 25,
+                "{pixel:?}"
+            );
+        }
+        let probe = NormRect {
+            x: 0.04,
+            y: 0.08,
+            w: 0.9,
+            h: 0.13,
+        };
+        assert!(doc
+            .select_text_in_rect(1, probe)
+            .unwrap()
+            .text
+            .contains("AuroraPDF"));
+        assert!(doc
+            .select_text_in_rect(1, NormRect { y: 0.7, ..probe })
+            .is_none());
+        assert!(PdfDocumentHandle::from_bytes(b"%PDF-invalid".to_vec()).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn selection_tracks_rotated_page_and_reverse_drag() {
+        let doc = PdfDocumentHandle::from_bytes(sample_pdf_bytes()).unwrap();
+        let selected = doc
+            .select_text_in_rect(
+                2,
+                NormRect {
+                    x: 0.8,
+                    y: 0.,
+                    w: 0.2,
+                    h: 0.9,
+                },
+            )
+            .unwrap();
+        assert!(selected.text.contains("Second Page"), "{}", selected.text);
+        assert!(selected
+            .line_rects
+            .iter()
+            .all(|r| r.x > 0.8 && r.x + r.w <= 1.0));
+        let reverse = doc
+            .select_text_between_points(1, (0.85, 0.14), (0.05, 0.13))
+            .unwrap();
+        assert!(reverse.text.contains("AuroraPDF"));
     }
 
     #[test]
     fn parses_in_memory_pdf_rasterizes_and_crops_png() {
         let mut handle = PdfDocumentHandle::from_bytes(sample_pdf_bytes()).unwrap();
-        assert_eq!(handle.num_pages, 1);
-        let expected_size = if cfg!(target_os = "macos") {
-            PageSize {
-                width: 300.0,
-                height: 400.0,
-            }
-        } else {
-            // 非 macOS 平台当前使用占位解析，页面尺寸回退为 A4。
-            PageSize::default()
+        assert_eq!(handle.num_pages, 2);
+        let expected_size = PageSize {
+            width: 300.0,
+            height: 400.0,
         };
         assert_eq!(handle.page_size(1), expected_size);
 
@@ -1114,27 +1161,25 @@ startxref
         assert!(loaded.width() > 50);
         assert!(loaded.height() > 50);
 
-        #[cfg(target_os = "macos")]
-        {
-            assert!(!handle.is_image_only_pdf());
-            assert_eq!(handle.search_pages("AuroraPDF"), vec![1]);
-            let sel = handle
-                .select_text_between_points(1, (0.05, 0.13), (0.85, 0.14))
-                .expect("should select sample PDF text");
-            assert!(sel.text.contains("AuroraPDF"));
-            assert!(!sel.line_rects.is_empty());
-
-            let retina = handle.render_page(1, 1.0, 2.0).unwrap();
-            assert_eq!((retina.width, retina.height), (600, 800));
-            // The first ink pixel should stay at the same normalized location on Retina.
-            let first_ink_row = |bitmap: &RenderedPageBitmap| {
-                let index = bitmap.bgra.chunks_exact(4)
-                    .position(|pixel| pixel[0].max(pixel[1]).max(pixel[2]) < 100)
-                    .expect("rendered PDF contains dark text");
-                (index / bitmap.width as usize) as f32 / bitmap.height as f32
-            };
-            assert!((first_ink_row(&bmp) - first_ink_row(&retina)).abs() < 0.01);
-        }
+        assert!(!handle.is_image_only_pdf());
+        assert_eq!(handle.search_pages("AuroraPDF"), vec![1]);
+        let sel = handle
+            .select_text_between_points(1, (0.05, 0.13), (0.85, 0.14))
+            .expect("should select sample PDF text");
+        assert!(sel.text.contains("AuroraPDF"));
+        assert!(!sel.line_rects.is_empty());
+        let retina = handle.render_page(1, 1.0, 2.0).unwrap();
+        assert_eq!((retina.width, retina.height), (600, 800));
+        // The first ink pixel should stay at the same normalized location on Retina.
+        let first_ink_row = |bitmap: &RenderedPageBitmap| {
+            let index = bitmap
+                .bgra
+                .chunks_exact(4)
+                .position(|pixel| pixel[0].max(pixel[1]).max(pixel[2]) < 100)
+                .expect("rendered PDF contains dark text");
+            (index / bitmap.width as usize) as f32 / bitmap.height as f32
+        };
+        assert!((first_ink_row(&bmp) - first_ink_row(&retina)).abs() < 0.01);
     }
 
     #[test]

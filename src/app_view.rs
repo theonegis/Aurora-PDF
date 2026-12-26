@@ -2306,18 +2306,6 @@ impl AuroraApp {
                             .line_height(relative(1.65))
                             .child("打开 PDF、OFD 或 EPUB 文档开始阅读"),
                     )
-                    .when_some(self.status_error.clone(), |el, err| {
-                        el.child(
-                            div()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(8.0))
-                                .bg(rgb(0xfde8ea))
-                                .text_size(px(12.5))
-                                .text_color(rgb(0xc54758))
-                                .child(err),
-                        )
-                    })
                     .child(
                         div()
                             .id("empty-open-btn")
@@ -2780,7 +2768,7 @@ impl AuroraApp {
                                         .absolute()
                                         .size_full(),
                                     )
-                                    .when(bmp.is_none() && !page_errors.contains_key(&page_num) && !supports_text, |el| {
+                                    .when(bmp.is_none() && !page_errors.contains_key(&page_num), |el| {
                                         el.child(div().p(px(16.0)).text_color(rgb(0x64748b)).child("正在渲染…"))
                                     })
                                     .when_some(page_errors.remove(&page_num), |el, message| {
@@ -5989,6 +5977,32 @@ impl Render for AuroraApp {
             )
             // Unified toolbar
             .child(self.render_top_chrome(window, cx))
+            .when_some(self.status_error.clone(), |el, message| {
+                el.child(
+                    div()
+                        .id("reader-error")
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .bg(rgb(0xfde8ea))
+                        .text_size(px(12.5))
+                        .text_color(rgb(0x982b3b))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(message))
+                        .child(
+                            div()
+                                .id("dismiss-reader-error")
+                                .cursor_pointer()
+                                .child("关闭")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.status_error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             // Main Split Workspace
             .child(
                 div()
