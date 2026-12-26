@@ -23,7 +23,10 @@ jobs:
             libasound2-dev libfontconfig1-dev libssl-dev clang cmake dpkg-dev
       - name: Stage native PDFium
         if: runner.os != 'macOS'
-        run: python packaging/fetch_pdfium.py --out target/release
+        shell: bash
+        run: |
+          python packaging/fetch_pdfium.py --out target/release
+          python -c "from pathlib import Path; print('AURORA_PDFIUM_PATH=' + str(next(Path('target/release').glob('*pdfium.*')).resolve()))" >> "$GITHUB_ENV"
       - name: Test native reader
         run: cargo test --locked --release --lib
       - name: Build application
