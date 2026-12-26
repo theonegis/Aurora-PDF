@@ -10,7 +10,7 @@ import tomllib
 import zipfile
 from pathlib import Path
 
-manifest = tomllib.loads(Path("Cargo.toml").read_text())
+manifest = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
 version = manifest["package"]["version"]
 arch = platform.machine().lower()
 release = Path("target/release")
@@ -72,7 +72,7 @@ def linux(stage):
     (stage / "DEBIAN/control").write_text(
         f"Package: aurora-pdf\nVersion: {version}\nArchitecture: {deb_arch}\n"
         f"Maintainer: {manifest['package']['authors'][0]}\n"
-        f"Depends: {deps}, libvulkan1, libxkbcommon-x11-0\n"
+        f"Depends: {deps}, libvulkan1\n"
         f"Description: {manifest['package']['description']}\n"
     )
     deb = dist / f"aurora-pdf_{version}_{deb_arch}.deb"
