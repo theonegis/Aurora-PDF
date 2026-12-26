@@ -1,3 +1,4 @@
+use crate::{document::FixedFormat, ofd_engine::OfdBackend};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use gpui::RenderImage;
 use image::{DynamicImage, Frame, ImageBuffer, ImageFormat, Rgba};
@@ -51,29 +52,86 @@ pub struct RenderedPageBitmap {
     pub bgra: Arc<Vec<u8>>,
 }
 
-pub struct PdfDocumentHandle {
-    pub raw_bytes: Arc<Vec<u8>>,
+enum Backend {
+    Pdf(Vec<u8>),
+    Ofd(Arc<std::sync::Mutex<OfdBackend>>),
+}
+
+type BitmapResult = Result<RenderedPageBitmap, String>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RasterKey {
+    page: usize,
+    width: u32,
+    height: u32,
+    thumbnail: bool,
+}
+
+pub(crate) struct OfdJob {
+    source: Arc<std::sync::Mutex<OfdBackend>>,
+    key: RasterKey,
+    dpi: f64,
+}
+
+impl OfdJob {
+    pub fn render(&self) -> BitmapResult {
+        self.source
+            .lock()
+            .map_err(|_| "OFD 渲染器不可用".to_string())?
+            .render(self.key.page, self.dpi)
+    }
+}
+
+pub struct FixedDocumentHandle {
+    backend: Backend,
     pub num_pages: usize,
     pub page_sizes: Vec<PageSize>,
     pub outline: Vec<PdfOutlineNode>,
     pub page_texts: Vec<String>,
-    page_cache: HashMap<(usize, u32, u32), RenderedPageBitmap>,
-    thumb_cache: HashMap<usize, RenderedPageBitmap>,
+    page_cache: HashMap<RasterKey, BitmapResult>,
+    thumb_cache: HashMap<RasterKey, BitmapResult>,
+    rendering: bool,
 }
 
-impl PdfDocumentHandle {
+pub type PdfDocumentHandle = FixedDocumentHandle;
+
+impl FixedDocumentHandle {
+    pub fn open(format: FixedFormat, bytes: Vec<u8>) -> Result<Self, String> {
+        match format {
+            FixedFormat::Pdf => Self::from_bytes(bytes),
+            FixedFormat::Ofd => {
+                let (backend, page_sizes, outline) =
+                    OfdBackend::open(bytes).map_err(|e| format!("无法打开 OFD：{e}"))?;
+                Ok(Self {
+                    backend: Backend::Ofd(Arc::new(std::sync::Mutex::new(backend))),
+                    num_pages: page_sizes.len(),
+                    page_sizes,
+                    outline,
+                    page_texts: Vec::new(),
+                    page_cache: HashMap::new(),
+                    thumb_cache: HashMap::new(),
+                    rendering: false,
+                })
+            }
+        }
+    }
+
+    pub fn is_ofd(&self) -> bool {
+        matches!(self.backend, Backend::Ofd(_))
+    }
+
     /// Parses a PDF byte buffer and loads page dimensions, outline bookmarks, and searchable text.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
-        let raw_bytes = Arc::new(bytes);
-        let parsed = platform::inspect_pdf(&raw_bytes)?;
+        let parsed = platform::inspect_pdf(&bytes)?;
         Ok(Self {
-            raw_bytes,
+            backend: Backend::Pdf(bytes),
             num_pages: parsed.num_pages,
             page_sizes: parsed.page_sizes,
             outline: parsed.outline,
             page_texts: parsed.page_texts,
             page_cache: HashMap::new(),
             thumb_cache: HashMap::new(),
+            rendering: false,
         })
     }
 
@@ -113,47 +171,108 @@ impl PdfDocumentHandle {
             .collect()
     }
 
-    /// Returns a cached or newly rasterized page bitmap for `(page_number, zoom)`.
-    pub fn render_page(
-        &mut self,
-        page_number: usize,
-        zoom: f32,
-        scale_factor: f32,
-    ) -> Result<RenderedPageBitmap, String> {
-        let size = self.page_size(page_number);
+    pub(crate) fn page_key(&self, page: usize, zoom: f32, scale_factor: f32) -> RasterKey {
+        let size = self.page_size(page);
         let dpr = scale_factor.clamp(1.0, 2.5);
-        let target_w = ((size.width * zoom * dpr).round() as u32).clamp(16, 4096);
-        let target_h = ((size.height * zoom * dpr).round() as u32).clamp(16, 4096);
-        let cache_key = (page_number, target_w, target_h);
-        if let Some(cached) = self.page_cache.get(&cache_key) {
-            return Ok(cached.clone());
+        RasterKey {
+            page,
+            width: ((size.width * zoom * dpr).round() as u32).clamp(16, 4096),
+            height: ((size.height * zoom * dpr).round() as u32).clamp(16, 4096),
+            thumbnail: false,
         }
-
-        let bitmap = platform::rasterize_page(&self.raw_bytes, page_number, target_w, target_h)?;
-        // Keep cache bounded around the most recently visited pages/zooms.
-        if self.page_cache.len() > 24 {
-            self.page_cache.clear();
-        }
-        self.page_cache.insert(cache_key, bitmap.clone());
-        Ok(bitmap)
     }
 
-    /// Returns a cached or newly rasterized `124px` thumbnail bitmap for `page_number`.
-    pub fn render_thumbnail(&mut self, page_number: usize) -> Result<RenderedPageBitmap, String> {
-        if let Some(cached) = self.thumb_cache.get(&page_number) {
-            return Ok(cached.clone());
+    pub(crate) fn thumbnail_key(&self, page: usize) -> RasterKey {
+        let size = self.page_size(page);
+        let width = THUMB_LOGICAL_WIDTH * 2;
+        let height = ((width as f32 * size.height / size.width).round() as u32).clamp(16, 4096);
+        RasterKey {
+            page,
+            width,
+            height,
+            thumbnail: true,
         }
-        let size = self.page_size(page_number);
-        let aspect = if size.width > 0.0 {
-            size.height / size.width
+    }
+
+    fn cache(&mut self, key: RasterKey, result: BitmapResult) {
+        let (cache, limit) = if key.thumbnail {
+            (&mut self.thumb_cache, 96)
         } else {
-            1.414
+            (&mut self.page_cache, 24)
         };
-        let target_w = THUMB_LOGICAL_WIDTH * 2;
-        let target_h = ((target_w as f32 * aspect).round() as u32).max(16);
-        let bitmap = platform::rasterize_page(&self.raw_bytes, page_number, target_w, target_h)?;
-        self.thumb_cache.insert(page_number, bitmap.clone());
-        Ok(bitmap)
+        if cache.len() >= limit {
+            cache.clear();
+        }
+        cache.insert(key, result);
+    }
+
+    fn ofd_job(&self, key: RasterKey) -> Option<OfdJob> {
+        let Backend::Ofd(source) = &self.backend else {
+            return None;
+        };
+        let size = self.page_size(key.page);
+        let scale =
+            (key.width as f64 / size.width as f64).min(key.height as f64 / size.height as f64);
+        Some(OfdJob {
+            source: source.clone(),
+            key,
+            dpi: 72.0 * scale,
+        })
+    }
+
+    // One outstanding job per document. Re-evaluate the viewport after each
+    // completion so a rapid scroll or zoom never queues a backlog of stale work.
+    pub(crate) fn view_bitmap(
+        &mut self,
+        key: RasterKey,
+        next: &mut Option<OfdJob>,
+    ) -> Option<BitmapResult> {
+        let cache = if key.thumbnail {
+            &self.thumb_cache
+        } else {
+            &self.page_cache
+        };
+        if let Some(cached) = cache.get(&key) {
+            return Some(cached.clone());
+        }
+        if let Backend::Pdf(bytes) = &self.backend {
+            let result = platform::rasterize_page(bytes, key.page, key.width, key.height);
+            self.cache(key, result.clone());
+            return Some(result);
+        }
+        if !self.rendering {
+            *next = self.ofd_job(key);
+            self.rendering = true;
+        }
+        None
+    }
+
+    pub(crate) fn finish_job(&mut self, job: &OfdJob, result: BitmapResult) {
+        if let Backend::Ofd(source) = &self.backend {
+            if Arc::ptr_eq(source, &job.source) {
+                self.rendering = false;
+                self.cache(job.key, result);
+            }
+        }
+    }
+
+    fn render_now(&mut self, key: RasterKey) -> BitmapResult {
+        let mut next = None;
+        if let Some(result) = self.view_bitmap(key, &mut next) {
+            return result;
+        }
+        let job = next.ok_or_else(|| "正在渲染 OFD，请稍后重试".to_string())?;
+        let result = job.render();
+        self.finish_job(&job, result.clone());
+        result
+    }
+
+    pub fn render_page(&mut self, page: usize, zoom: f32, scale_factor: f32) -> BitmapResult {
+        self.render_now(self.page_key(page, zoom, scale_factor))
+    }
+
+    pub fn render_thumbnail(&mut self, page: usize) -> BitmapResult {
+        self.render_now(self.thumbnail_key(page))
     }
 
     /// Selects text between two normalized `[0.0, 1.0]` top-left points on a 1-based PDF page.
@@ -163,7 +282,10 @@ impl PdfDocumentHandle {
         start_norm: (f32, f32),
         end_norm: (f32, f32),
     ) -> Option<PdfTextSelection> {
-        platform::select_text_between_points(&self.raw_bytes, page_number, start_norm, end_norm)
+        let Backend::Pdf(bytes) = &self.backend else {
+            return None;
+        };
+        platform::select_text_between_points(bytes, page_number, start_norm, end_norm)
     }
 
     /// Selects text inside a normalized `[0.0, 1.0]` top-left rectangle on a 1-based PDF page.
@@ -172,7 +294,10 @@ impl PdfDocumentHandle {
         page_number: usize,
         norm_rect: NormRect,
     ) -> Option<PdfTextSelection> {
-        platform::select_text_in_rect(&self.raw_bytes, page_number, norm_rect)
+        let Backend::Pdf(bytes) = &self.backend else {
+            return None;
+        };
+        platform::select_text_in_rect(bytes, page_number, norm_rect)
     }
 
     /// Crops a normalized `[0.0, 1.0]` region of `page_number` and encodes it as a PNG data URL.
@@ -182,7 +307,16 @@ impl PdfDocumentHandle {
         norm_rect: NormRect,
         zoom: f32,
     ) -> Result<String, String> {
-        let bitmap = self.render_page(page_number, zoom, 2.0)?;
+        let bitmap = if self.is_ofd() {
+            // Reuse the displayed raster while the worker prefetches other pages.
+            self.page_cache.iter()
+                .filter(|(key, result)| key.page == page_number && result.is_ok())
+                .max_by_key(|(key, _)| key.width)
+                .and_then(|(_, result)| result.as_ref().ok()).cloned()
+                .ok_or_else(|| "请等待当前页渲染完成".to_string())?
+        } else {
+            self.render_page(page_number, zoom, 2.0)?
+        };
         let nx = norm_rect.x.clamp(0.0, 1.0);
         let ny = norm_rect.y.clamp(0.0, 1.0);
         let nw = norm_rect.w.clamp(0.0, 1.0 - nx);

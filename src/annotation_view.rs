@@ -193,7 +193,7 @@ impl AuroraApp {
 
     fn selected_annotation(&self, kind: AnnotationKind) -> Option<Annotation> {
         let (anchor, quote) = match self.active_doc()? {
-            OpenDocState::Pdf { .. } => {
+            OpenDocState::Fixed { .. } => {
                 let drag = self.pdf_selection.as_ref()?;
                 let selection = drag.selection.as_ref()?;
                 if selection.line_rects.is_empty() {
@@ -1025,7 +1025,7 @@ impl AuroraApp {
                                     .text_size(px(13.0))
                                     .text_color(p.soft_ink)
                                     .text_center()
-                                    .child("打开 PDF 或 EPUB 文档后可查看与管理批注。"),
+                                    .child("打开文档后可查看与管理批注。"),
                             )
                             .into_any_element()
                     }),

@@ -5,11 +5,11 @@
 <h1 align="center">AuroraPDF</h1>
 
 <p align="center">
-  <strong>基于 Rust (GPUI + Wry) 构建的跨平台原生 AI 伴读 PDF & EPUB 桌面阅读器</strong>
+  <strong>基于 Rust (GPUI + Wry) 构建的跨平台原生 AI 伴读 PDF、OFD 和 EPUB 桌面阅读器</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Rust-1.77.2%2B-orange?logo=rust" alt="Rust 1.77.2+" />
+  <img src="https://img.shields.io/badge/Rust-1.93%2B-orange?logo=rust" alt="Rust 1.93+" />
   <img src="https://img.shields.io/badge/UI-GPUI%20%2B%20Wry-2b8a96" alt="GPUI + Wry" />
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-blue" alt="Platforms" />
   <img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-lightgrey" alt="License" />
@@ -25,11 +25,12 @@
 
 ## 软件特色功能
 
-### 1. 原生高性能 PDF & EPUB 阅读
+### 1. 原生高性能 PDF、OFD 和 EPUB 阅读
 - **原生渲染**：基于 Rust + GPUI 原生 GPU 渲染，启动迅速、内存占用低；macOS 端直接调用系统原生 `PDFKit`，零第三方动态库依赖。
+- **OFD 版式文档**：通过打开文件按钮或 `⌘O` / `Ctrl+O` 选择 `.ofd` 文件。支持连续翻页、缩放、适合页面、缩略图和内置大纲跳转。没有大纲时可使用书签或缩略图。第一阶段暂未提供 OFD 划词、搜索、签章验证。
 - **高效阅读辅助**：支持多文档标签页、PDF 大纲目录与缩略图导航、关键词搜索（`⌘F` / `Ctrl+F`）、适合页面自适应缩放。
 - **流畅手势与窗口交互**：
-  - 鼠标位于 PDF 面板时，支持 **macOS 触控板双指捏合缩放** 与 **`⌘/Ctrl + 滚轮` 缩放**（缩放范围 `50% ~ 300%`）。
+  - 鼠标位于 PDF / OFD 面板时，支持 **macOS 触控板双指捏合缩放** 与 **`⌘/Ctrl + 滚轮` 缩放**（缩放范围 `50% ~ 300%`）。
   - 支持 **标题栏双击最大化/还原窗口**，且自动过滤按钮、标签页与搜索框区域，防止误触。
 
 ### 2. 多平台云端 AI 与本地 LLM 伴读
@@ -54,7 +55,7 @@
 | 保存批注 | `⌘ S` | `Ctrl + S` |
 | PDF 搜索 | `⌘ F` | `Ctrl + F` |
 | 区域截图模式 | `⌘ ⇧ A` | `Ctrl + Shift + A` |
-| PDF 面板缩放 | 双指捏合 / `⌘ + 滚轮` | `Ctrl + 滚轮` |
+| PDF / OFD 面板缩放 | 双指捏合 / `⌘ + 滚轮` | `Ctrl + 滚轮` |
 | 窗口最大化 / 还原 | 双击标题栏空白处 | 双击标题栏空白处 |
 | 退出截图 / 菜单 | `Esc` | `Esc` |
 
@@ -62,7 +63,7 @@
 
 ## 开发环境准备
 
-- **Rust 工具链**：`1.77.2` 及以上（推荐通过 [rustup](https://rustup.rs/) 安装最新 stable 版本）
+- **Rust 工具链**：`1.93` 及以上（推荐通过 [rustup](https://rustup.rs/) 安装最新 stable 版本）
 - **Git**：用于克隆源码
 
 ```bash

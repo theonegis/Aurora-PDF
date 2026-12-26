@@ -19,7 +19,7 @@ use crate::local_llm::{
 };
 use crate::gestures::{PinchGestureMonitor, PinchPump};
 use crate::pdf_engine::{
-    NormRect, PdfDocumentHandle, PdfOutlineNode, PdfTextSelection, RenderedPageBitmap,
+    FixedDocumentHandle, NormRect, PdfOutlineNode, PdfTextSelection,
     THUMB_LOGICAL_WIDTH,
 };
 use crate::webview_manager::{ProviderSessionInfo, WryProviderManager, WryWebViewSlot};
@@ -275,12 +275,12 @@ struct EpubTextSelection {
 }
 
 enum OpenDocState {
-    Pdf {
+    Fixed {
         id: String,
         file_name: String,
         annotations: AnnotationBook,
         title: String,
-        handle: PdfDocumentHandle,
+        handle: FixedDocumentHandle,
         current_page: usize,
         zoom: f32,
         search_hits: Vec<usize>,
@@ -300,49 +300,54 @@ enum OpenDocState {
 impl OpenDocState {
     fn id(&self) -> &str {
         match self {
-            OpenDocState::Pdf { id, .. } | OpenDocState::Epub { id, .. } => id,
+            OpenDocState::Fixed { id, .. } | OpenDocState::Epub { id, .. } => id,
         }
     }
 
     fn kind_badge(&self) -> &'static str {
         match self {
-            OpenDocState::Pdf { .. } => "PDF",
+            OpenDocState::Fixed { handle, .. } if handle.is_ofd() => "OFD",
+            OpenDocState::Fixed { .. } => "PDF",
             OpenDocState::Epub { .. } => "EPUB",
         }
     }
 
     fn file_name(&self) -> &str {
         match self {
-            OpenDocState::Pdf { file_name, .. } | OpenDocState::Epub { file_name, .. } => file_name,
+            OpenDocState::Fixed { file_name, .. } | OpenDocState::Epub { file_name, .. } => file_name,
         }
     }
 
     fn title(&self) -> &str {
         match self {
-            OpenDocState::Pdf { title, .. } | OpenDocState::Epub { title, .. } => title,
+            OpenDocState::Fixed { title, .. } | OpenDocState::Epub { title, .. } => title,
         }
     }
 
-    fn is_pdf(&self) -> bool {
-        matches!(self, OpenDocState::Pdf { .. })
+    fn is_fixed(&self) -> bool {
+        matches!(self, OpenDocState::Fixed { .. })
+    }
+
+    fn is_ofd(&self) -> bool {
+        matches!(self, Self::Fixed { handle, .. } if handle.is_ofd())
     }
 
     fn default_capture_mode(&self) -> bool {
         match self {
-            OpenDocState::Pdf { handle, .. } => handle.is_image_only_pdf(),
+            OpenDocState::Fixed { handle, .. } => !handle.is_ofd() && handle.is_image_only_pdf(),
             OpenDocState::Epub { .. } => false,
         }
     }
 
     fn annotations(&self) -> &AnnotationBook {
         match self {
-            Self::Pdf { annotations, .. } | Self::Epub { annotations, .. } => annotations,
+            Self::Fixed { annotations, .. } | Self::Epub { annotations, .. } => annotations,
         }
     }
 
     fn annotations_mut(&mut self) -> &mut AnnotationBook {
         match self {
-            Self::Pdf { annotations, .. } | Self::Epub { annotations, .. } => annotations,
+            Self::Fixed { annotations, .. } | Self::Epub { annotations, .. } => annotations,
         }
     }
 }
@@ -752,7 +757,7 @@ impl AuroraApp {
             return;
         }
         let dialog = rfd::AsyncFileDialog::new()
-            .add_filter("PDF & EPUB 电子书", &["pdf", "epub"])
+            .add_filter("PDF、OFD 和 EPUB 文档", &["pdf", "ofd", "epub"])
             .set_parent(window);
 
         cx.spawn(async move |this, cx| {
@@ -771,15 +776,16 @@ impl AuroraApp {
                 .spawn(async move {
                     let loaded = load_document_from_path(&path)?;
                     match loaded {
-                        LoadedDocument::Pdf {
+                        LoadedDocument::Fixed {
+                            format,
                             file_name,
                             fingerprint,
                             title,
                             bytes,
                             ..
                         } => {
-                            let handle = PdfDocumentHandle::from_bytes(bytes)?;
-                            Ok(OpenDocState::Pdf {
+                            let handle = FixedDocumentHandle::open(format, bytes)?;
+                            Ok(OpenDocState::Fixed {
                                 annotations: AnnotationBook::open(&fingerprint),
                                 id: fingerprint,
                                 file_name,
@@ -882,7 +888,7 @@ impl AuroraApp {
 
     fn update_search_query(&mut self, q: String, cx: &mut Context<Self>) {
         self.search_query = q.clone();
-        if let Some(OpenDocState::Pdf {
+        if let Some(OpenDocState::Fixed {
             handle,
             search_hits,
             ..
@@ -894,7 +900,7 @@ impl AuroraApp {
     }
 
     fn jump_to_pdf_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        if let Some(OpenDocState::Pdf {
+        if let Some(OpenDocState::Fixed {
             handle,
             current_page,
             ..
@@ -989,7 +995,7 @@ impl AuroraApp {
 
     fn zoom_in_active_doc(&mut self, cx: &mut Context<Self>) {
         match self.active_doc_mut() {
-            Some(OpenDocState::Pdf { zoom, .. }) => {
+            Some(OpenDocState::Fixed { zoom, .. }) => {
                 *zoom = (*zoom + 0.15).min(MAX_PDF_ZOOM);
                 cx.notify();
             }
@@ -1003,7 +1009,7 @@ impl AuroraApp {
 
     fn zoom_out_active_doc(&mut self, cx: &mut Context<Self>) {
         match self.active_doc_mut() {
-            Some(OpenDocState::Pdf { zoom, .. }) => {
+            Some(OpenDocState::Fixed { zoom, .. }) => {
                 *zoom = (*zoom - 0.15).max(MIN_PDF_ZOOM);
                 cx.notify();
             }
@@ -1028,7 +1034,7 @@ impl AuroraApp {
         if !is_in_pdf_panel(pos, stage_bounds) {
             return;
         }
-        if let Some(OpenDocState::Pdf { zoom, .. }) = self.active_doc_mut() {
+        if let Some(OpenDocState::Fixed { zoom, .. }) = self.active_doc_mut() {
             let next_zoom = apply_pdf_pinch_zoom(*zoom, magnification);
             if (next_zoom - *zoom).abs() >= 0.001 {
                 *zoom = next_zoom;
@@ -1046,14 +1052,14 @@ impl AuroraApp {
         {
             return false;
         }
-        if matches!(self.active_doc(), Some(OpenDocState::Pdf { .. })) {
+        if matches!(self.active_doc(), Some(OpenDocState::Fixed { .. })) {
             let bounds = *self.pdf_stage_bounds.borrow();
             if !is_in_pdf_panel(ev.position, bounds) {
                 return false;
             }
             let delta = ev.delta.pixel_delta(px(20.0));
             let dy = f32::from(delta.y);
-            if let Some(OpenDocState::Pdf { zoom, .. }) = self.active_doc_mut() {
+            if let Some(OpenDocState::Fixed { zoom, .. }) = self.active_doc_mut() {
                 let next = apply_pdf_wheel_zoom(*zoom, dy);
                 if (next - *zoom).abs() >= 0.0005 {
                     *zoom = next;
@@ -1086,7 +1092,7 @@ impl AuroraApp {
         let stage_bounds = *self.pdf_stage_bounds.borrow();
         let stage_w = f32::from(stage_bounds.size.width);
         let stage_h = f32::from(stage_bounds.size.height);
-        if let Some(OpenDocState::Pdf {
+        if let Some(OpenDocState::Fixed {
             handle,
             current_page,
             zoom,
@@ -1106,8 +1112,8 @@ impl AuroraApp {
     }
 
     fn update_pdf_bottom_hover(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let is_pdf = self.active_doc().is_some_and(OpenDocState::is_pdf);
-        let next_visible = if !is_pdf
+        let is_fixed = self.active_doc().is_some_and(OpenDocState::is_fixed);
+        let next_visible = if !is_fixed
             || self.annotation_overlay_open()
             || self.settings_tab.is_some()
             || self.pdf_drag_selecting
@@ -1497,7 +1503,7 @@ impl AuroraApp {
                 .map(|s| (s.page_number, s.start_norm, s.current_norm))
             {
                 let next_sel = match self.active_doc() {
-                    Some(OpenDocState::Pdf { handle, .. }) => {
+                    Some(OpenDocState::Fixed { handle, .. }) => {
                         handle.select_text_between_points(page_num, start_norm, current_norm)
                     }
                     _ => None,
@@ -1529,10 +1535,10 @@ impl AuroraApp {
                     .unwrap_or((595.0, 842.0));
                 if rect.w * page_size_px.0 >= 14.0 && rect.h * page_size_px.1 >= 14.0 {
                     let zoom = match self.active_doc() {
-                        Some(OpenDocState::Pdf { zoom, .. }) => *zoom,
+                        Some(OpenDocState::Fixed { zoom, .. }) => *zoom,
                         _ => 1.15,
                     };
-                    if let Some(OpenDocState::Pdf { handle, .. }) = self.active_doc_mut() {
+                    if let Some(OpenDocState::Fixed { handle, .. }) = self.active_doc_mut() {
                         match handle.crop_region_to_png_data_url(crop.page_number, rect, zoom) {
                             Ok(data_url) => {
                                 self.captured_crop = Some(CapturedCrop {
@@ -1596,7 +1602,7 @@ impl AuroraApp {
             {
                 if let Some(norm) = self.handle_page_norm_pos(page_num, pos) {
                     let next_sel = match self.active_doc() {
-                        Some(OpenDocState::Pdf { handle, .. }) => {
+                        Some(OpenDocState::Fixed { handle, .. }) => {
                             handle.select_text_between_points(page_num, start, norm)
                         }
                         _ => None,
@@ -1663,7 +1669,9 @@ impl AuroraApp {
         let active_doc = self.active_doc();
         let active_doc_id = active_doc.map(|d| d.id().to_string()).unwrap_or_default();
         let has_doc = active_doc.is_some();
-        let is_pdf = active_doc.is_some_and(OpenDocState::is_pdf);
+        let is_fixed = active_doc.is_some_and(OpenDocState::is_fixed);
+        let is_ofd = active_doc.is_some_and(OpenDocState::is_ofd);
+        let searchable = is_fixed && !is_ofd;
         let llm_panel_open = !self.settings.hide_ai_panel && !self.annotation_list_open;
         let annotations_panel_open = self.annotation_list_open;
 
@@ -1926,7 +1934,7 @@ impl AuroraApp {
                                 "icons/phosphor-regular/corners-out.svg",
                                 "适合页面",
                                 false,
-                                !is_pdf,
+                                !is_fixed,
                                 cx.listener(|this, _, _, cx| {
                                     this.fit_pdf_to_panel(cx);
                                 }),
@@ -1950,8 +1958,8 @@ impl AuroraApp {
                                 "pdf-mode-select",
                                 "icons/phosphor-regular/cursor-text.svg",
                                 "划词模式",
-                                has_doc && !self.capture_mode,
-                                !has_doc,
+                                has_doc && !is_ofd && !self.capture_mode,
+                                !has_doc || is_ofd,
                                 cx.listener(|this, _, _, cx| {
                                     this.capture_mode = false;
                                     this.crop_drag = None;
@@ -1963,8 +1971,8 @@ impl AuroraApp {
                                 "pdf-mode-capture",
                                 "icons/phosphor-regular/selection.svg",
                                 "区域截图模式 (⌘⇧A)",
-                                is_pdf && self.capture_mode,
-                                !is_pdf,
+                                is_fixed && self.capture_mode,
+                                !is_fixed,
                                 cx.listener(|this, _, _, cx| {
                                     this.capture_mode = true;
                                     this.pdf_selection = None;
@@ -1984,7 +1992,7 @@ impl AuroraApp {
                     .items_center()
                     .gap(px(6.0))
                     .flex_shrink_0()
-                    .when(self.search_open && is_pdf, |el| {
+                    .when(self.search_open && searchable, |el| {
                         el.child(
                             div()
                                 .w(px(132.0))
@@ -2001,8 +2009,8 @@ impl AuroraApp {
                                 "toggle-search-btn",
                                 "icons/phosphor-regular/magnifying-glass.svg",
                                 "搜索 (⌘F)",
-                                is_pdf && self.search_open,
-                                !is_pdf,
+                                searchable && self.search_open,
+                                !searchable,
                                 cx.listener(|this, _, window, cx| {
                                     this.search_open = !this.search_open;
                                     if this.search_open {
@@ -2296,7 +2304,7 @@ impl AuroraApp {
                             .text_color(p.soft_ink)
                             .text_center()
                             .line_height(relative(1.65))
-                            .child("打开 PDF 或 EPUB，选中文字或框选图片向 AI 提问"),
+                            .child("打开 PDF、OFD 或 EPUB 文档开始阅读"),
                     )
                     .when_some(self.status_error.clone(), |el, err| {
                         el.child(
@@ -2331,7 +2339,7 @@ impl AuroraApp {
             )
     }
 
-    fn render_pdf_viewer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_fixed_viewer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette.clone();
         let window_radius = if window.is_maximized() {
             px(0.0)
@@ -2346,7 +2354,7 @@ impl AuroraApp {
         let thumb_top = self.pdf_thumbs_scroll_handle.top_item() + 1;
         let stage_top = self.pdf_scroll_handle.top_item() + 1;
 
-        let Some(OpenDocState::Pdf {
+        let Some(OpenDocState::Fixed {
             handle,
             current_page,
             zoom,
@@ -2361,34 +2369,64 @@ impl AuroraApp {
         let cur_zoom = *zoom;
         let num_pages = handle.num_pages;
         let hits = search_hits.clone();
+        let supports_text = !handle.is_ofd();
         let outline_nodes = flatten_outline(&handle.outline, 0);
 
-        // Rasterize thumbnails near viewport + first 16 pages lazily.
-        let mut rendered_thumbs: HashMap<usize, RenderedPageBitmap> = HashMap::new();
-        for page_num in 1..=num_pages {
-            let near_thumb = page_num <= 12
-                || (page_num >= thumb_top.saturating_sub(4) && page_num <= thumb_top + 14)
-                || (page_num >= cur_page.saturating_sub(2) && page_num <= cur_page + 2);
-            if near_thumb {
-                if let Ok(bmp) = handle.render_thumbnail(page_num) {
-                    rendered_thumbs.insert(page_num, bmp);
+        let mut next = None;
+        let mut rendered_pages = HashMap::new();
+        let mut page_errors = HashMap::new();
+        let mut page_sizes = Vec::with_capacity(num_pages);
+        let mut nearby = Vec::new();
+        for page in 1..=num_pages {
+            let size = handle.page_size(page);
+            page_sizes.push((page, size.width * cur_zoom, size.height * cur_zoom));
+            if page.abs_diff(cur_page) <= 3 || page.abs_diff(stage_top) <= 3 {
+                nearby.push(page);
+            }
+        }
+        nearby.sort_by_key(|page| page.abs_diff(cur_page));
+        for page in nearby {
+            let key = handle.page_key(page, cur_zoom, scale_factor);
+            match handle.view_bitmap(key, &mut next) {
+                Some(Ok(bitmap)) => {
+                    rendered_pages.insert(page, bitmap);
                 }
+                Some(Err(error)) => {
+                    page_errors.insert(page, error);
+                }
+                None => {}
             }
         }
 
-        // Rasterize main PDF pages around current_page and scroll viewport.
-        let mut rendered_pages: HashMap<usize, RenderedPageBitmap> = HashMap::new();
-        let mut page_sizes: Vec<(usize, f32, f32)> = Vec::with_capacity(num_pages);
-        for page_num in 1..=num_pages {
-            let sz = handle.page_size(page_num);
-            page_sizes.push((page_num, sz.width * cur_zoom, sz.height * cur_zoom));
-            let near_stage = (page_num >= cur_page.saturating_sub(2) && page_num <= cur_page + 3)
-                || (page_num >= stage_top.saturating_sub(2) && page_num <= stage_top + 3);
-            if near_stage {
-                if let Ok(bmp) = handle.render_page(page_num, cur_zoom, scale_factor) {
-                    rendered_pages.insert(page_num, bmp);
+        let mut rendered_thumbs = HashMap::new();
+        if sidebar_open && side_tab == PdfSideTab::Pages {
+            for page in 1..=num_pages {
+                if page.abs_diff(cur_page) <= 2
+                    || (thumb_top.saturating_sub(4)..=thumb_top + 14).contains(&page)
+                {
+                    let key = handle.thumbnail_key(page);
+                    if let Some(Ok(bitmap)) = handle.view_bitmap(key, &mut next) {
+                        rendered_thumbs.insert(page, bitmap);
+                    }
                 }
             }
+        }
+        if let Some(job) = next {
+            let id = self.active_doc_id.clone();
+            cx.spawn(async move |this, cx| {
+                let (job, result) = cx.background_executor().spawn(async move {
+                    let result = job.render();
+                    (job, result)
+                }).await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(OpenDocState::Fixed { handle, .. }) =
+                        this.docs.iter_mut().find(|doc| doc.id() == id)
+                    {
+                        handle.finish_job(&job, result);
+                        cx.notify();
+                    }
+                });
+            }).detach();
         }
 
         let pdf_sel = self.pdf_selection.clone();
@@ -2452,7 +2490,7 @@ impl AuroraApp {
                                     }),
                                 )),
                         )
-                        .when(search_query.trim().chars().count() >= 2, |sb| {
+                        .when(supports_text && search_query.trim().chars().count() >= 2, |sb| {
                             sb.child(
                                 div()
                                     .p(px(8.0))
@@ -2582,7 +2620,7 @@ impl AuroraApp {
                                             .p(px(8.0))
                                             .text_size(px(12.5))
                                             .text_color(p.muted)
-                                            .child("该 PDF 未内置大纲书签，可切换「缩略图」快速跳转。"),
+                                            .child("该文档未内置大纲书签，可切换「缩略图」快速跳转。"),
                                     )
                                 })
                                 .children(outline_nodes.into_iter().enumerate().map(
@@ -2674,7 +2712,7 @@ impl AuroraApp {
                                 if is_zoom_wheel_modifier(ev.modifiers) {
                                     let delta = ev.delta.pixel_delta(px(20.0));
                                     let dy = f32::from(delta.y);
-                                    if let Some(OpenDocState::Pdf { zoom, .. }) =
+                                    if let Some(OpenDocState::Fixed { zoom, .. }) =
                                         this.active_doc_mut()
                                     {
                                         *zoom = apply_pdf_wheel_zoom(*zoom, dy);
@@ -2684,7 +2722,7 @@ impl AuroraApp {
                                     return;
                                 }
                                 let top_page = this.pdf_scroll_handle.top_item() + 1;
-                                if let Some(OpenDocState::Pdf {
+                                if let Some(OpenDocState::Fixed {
                                     handle,
                                     current_page,
                                     ..
@@ -2725,8 +2763,10 @@ impl AuroraApp {
                                     .border_color(rgb(0xdbe8ea))
                                     .cursor(if capture_mode {
                                         CursorStyle::Crosshair
-                                    } else {
+                                    } else if supports_text {
                                         CursorStyle::IBeam
+                                    } else {
+                                        CursorStyle::Arrow
                                     })
                                     .child(
                                         canvas(
@@ -2740,6 +2780,12 @@ impl AuroraApp {
                                         .absolute()
                                         .size_full(),
                                     )
+                                    .when(bmp.is_none() && !page_errors.contains_key(&page_num) && !supports_text, |el| {
+                                        el.child(div().p(px(16.0)).text_color(rgb(0x64748b)).child("正在渲染…"))
+                                    })
+                                    .when_some(page_errors.remove(&page_num), |el, message| {
+                                        el.child(div().p(px(16.0)).text_color(rgb(0xb42318)).child(message))
+                                    })
                                     .when_some(bmp, |box_el, bitmap| {
                                         box_el.child(
                                             img(bitmap.render_image)
@@ -2928,7 +2974,7 @@ impl AuroraApp {
                                             else {
                                                 return;
                                             };
-                                            if let Some(OpenDocState::Pdf { current_page, .. }) =
+                                            if let Some(OpenDocState::Fixed { current_page, .. }) =
                                                 this.active_doc_mut()
                                             {
                                                 *current_page = page_num;
@@ -2941,7 +2987,7 @@ impl AuroraApp {
                                                     start_norm: norm,
                                                     current_norm: norm,
                                                 });
-                                            } else {
+                                            } else if supports_text {
                                                 this.pdf_drag_selecting = true;
                                                 this.pdf_selection = Some(PdfDragSelection {
                                                     page_number: page_num,
@@ -2978,7 +3024,7 @@ impl AuroraApp {
                                                     w: 0.06,
                                                     h: 0.03,
                                                 };
-                                                if let Some(OpenDocState::Pdf { handle, .. }) =
+                                                if let Some(OpenDocState::Fixed { handle, .. }) =
                                                     this.active_doc()
                                                 {
                                                     handle
@@ -5811,7 +5857,7 @@ impl Render for AuroraApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette.clone();
         let maximized = window.is_maximized();
-        let active_doc_kind = self.active_doc().map(|d| d.is_pdf());
+        let active_doc_kind = self.active_doc().map(|d| d.is_fixed());
         let entity_for_split = cx.entity().clone();
         let entity_for_zoom_wheel = cx.entity().clone();
         let ctx_menu = self.context_menu.clone();
@@ -5820,7 +5866,7 @@ impl Render for AuroraApp {
         let ui_font = self.effective_ui_font();
 
         let left_stage: AnyElement = match active_doc_kind {
-            Some(true) => self.render_pdf_viewer(window, cx),
+            Some(true) => self.render_fixed_viewer(window, cx),
             Some(false) => self.render_epub_viewer(maximized, cx),
             None => self.render_empty_reader_stage(cx).into_any_element(),
         };
@@ -5863,7 +5909,7 @@ impl Render for AuroraApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSearchAction, window, cx| {
-                if !this.annotation_overlay_open() && this.active_doc().is_some_and(OpenDocState::is_pdf) {
+                if !this.annotation_overlay_open() && this.active_doc().is_some_and(|doc| doc.is_fixed() && !doc.is_ofd()) {
                     this.search_open = !this.search_open;
                     if this.search_open {
                         this.search_input.update(cx, |s, cx| s.focus(window, cx));
@@ -5872,7 +5918,7 @@ impl Render for AuroraApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleCaptureAction, _, cx| {
-                if !this.annotation_overlay_open() && this.active_doc().is_some_and(OpenDocState::is_pdf) {
+                if !this.annotation_overlay_open() && this.active_doc().is_some_and(OpenDocState::is_fixed) {
                     this.capture_mode = !this.capture_mode;
                     this.pdf_selection = None;
                     this.crop_drag = None;

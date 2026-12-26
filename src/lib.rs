@@ -5,6 +5,7 @@ pub mod config;
 pub mod document;
 pub mod local_llm;
 mod gestures;
+mod ofd_engine;
 pub mod pdf_engine;
 pub mod webview_manager;
 

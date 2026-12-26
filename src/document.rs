@@ -52,9 +52,16 @@ pub struct EpubChapter {
     pub blocks: Vec<EpubBlock>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixedFormat {
+    Pdf,
+    Ofd,
+}
+
 #[derive(Debug, Clone)]
 pub enum LoadedDocument {
-    Pdf {
+    Fixed {
+        format: FixedFormat,
         file_name: String,
         path: String,
         fingerprint: String,
@@ -72,7 +79,7 @@ pub enum LoadedDocument {
     },
 }
 
-/// Loads a local PDF or EPUB file into an in-memory document structure.
+/// Loads a local PDF, OFD or EPUB file into an in-memory document structure.
 pub fn load_document_from_path(path: &Path) -> Result<LoadedDocument, String> {
     let file_name = path
         .file_name()
@@ -90,13 +97,18 @@ pub fn load_document_from_path(path: &Path) -> Result<LoadedDocument, String> {
     let fingerprint = format!("{:x}", Sha256::digest(&bytes));
 
     match ext.as_str() {
-        "pdf" => {
-            let title = file_name
-                .strip_suffix(".pdf")
-                .or_else(|| file_name.strip_suffix(".PDF"))
+        "pdf" | "ofd" => {
+            let title = path
+                .file_stem()
+                .and_then(|s| s.to_str())
                 .unwrap_or(&file_name)
-                .to_string();
-            Ok(LoadedDocument::Pdf {
+                .to_owned();
+            Ok(LoadedDocument::Fixed {
+                format: if ext == "ofd" {
+                    FixedFormat::Ofd
+                } else {
+                    FixedFormat::Pdf
+                },
                 file_name,
                 path: path_str,
                 fingerprint,
@@ -120,7 +132,9 @@ pub fn load_document_from_path(path: &Path) -> Result<LoadedDocument, String> {
                 toc: parsed.toc,
             })
         }
-        _ => Err(format!("暂不支持该文件格式（仅支持 PDF / EPUB）：.{ext}")),
+        _ => Err(format!(
+            "暂不支持该文件格式（仅支持 PDF / OFD / EPUB）：.{ext}"
+        )),
     }
 }
 
