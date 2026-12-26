@@ -12,7 +12,7 @@ pub mod webview_manager;
 use app_view::{init_keybindings, AuroraApp, QuitAction};
 use assets::AuroraAssets;
 use gpui::{
-    point, px, size, App, AppContext, Application, Bounds, Focusable, TitlebarOptions,
+    px, size, App, AppContext, Application, Bounds, Focusable, TitlebarOptions,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
 };
 use gpui_component::Root;
@@ -65,11 +65,8 @@ pub fn run() {
                     title: Some("AuroraPDF".into()),
                     // Linux/Windows 使用自绘标题栏与窗口按钮；macOS 保留原生交通灯。
                     appears_transparent: !cfg!(target_os = "macos"),
-                    traffic_light_position: if cfg!(target_os = "macos") {
-                        Some(point(px(14.0), px(19.0)))
-                    } else {
-                        None
-                    },
+                    // 由 AppKit 根据原生标题栏高度布局三个窗口按钮。
+                    traffic_light_position: None,
                 }),
                 #[cfg(target_os = "linux")]
                 window_decorations: Some(WindowDecorations::Client),
