@@ -1494,7 +1494,7 @@ mod win32_dock {
         let raw_url = provider_url(provider.as_str())
             .ok_or_else(|| format!("未知的模型平台：{}", provider.as_str()))?;
 
-        let parent_hwnd = match window.window_handle().map(|h| h.as_raw()) {
+        let parent_hwnd = match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
             Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
             _ => return Err("无法获取 Windows 宿主窗口句柄".to_string()),
         };
