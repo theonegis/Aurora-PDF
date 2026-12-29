@@ -887,7 +887,11 @@ impl AuroraApp {
             .into_any_element()
     }
 
-    pub(super) fn render_annotations_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_annotations_panel(
+        &self,
+        maximized: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = &self.palette;
         let doc_meta = self.active_doc().map(|doc| {
             let annotations = doc.annotations();
@@ -900,7 +904,9 @@ impl AuroraApp {
             .h_full()
             .min_h_0()
             .bg(p.webview_bg)
-            .when(!cfg!(target_os = "macos"), |el| el.rounded_br(px(12.0)))
+            .when(!cfg!(target_os = "macos"), |el| {
+                el.rounded_br(super::frame_radius(maximized))
+            })
             .flex()
             .flex_col()
             .child(

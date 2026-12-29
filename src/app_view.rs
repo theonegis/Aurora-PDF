@@ -58,7 +58,7 @@ actions!(
 const CONTEXT_NAME: &str = "AuroraApp";
 const MIN_PDF_ZOOM: f32 = 0.5;
 const MAX_PDF_ZOOM: f32 = 3.0;
-const TOOLBAR_HEIGHT: f32 = 52.0;
+const TOOLBAR_HEIGHT: f32 = 46.0;
 const MIN_COMPOSER_HEIGHT: f32 = 108.0;
 const MAX_COMPOSER_HEIGHT: f32 = 360.0;
 const DEFAULT_COMPOSER_HEIGHT: f32 = 150.0;
@@ -92,6 +92,14 @@ pub fn init_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-s", SaveAnnotationsAction, Some(CONTEXT_NAME)),
         KeyBinding::new("escape", EscapeAction, Some(CONTEXT_NAME)),
     ]);
+}
+
+fn frame_radius(maximized: bool) -> Pixels {
+    if maximized {
+        px(0.0)
+    } else {
+        px(12.0)
+    }
 }
 
 pub fn sync_gpui_component_theme(palette: &ThemePalette, cx: &mut App) {
@@ -1647,13 +1655,7 @@ impl AuroraApp {
 
     fn render_top_chrome(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
-        // Maximized windows fill the screen edge-to-edge, so drop the client-side
-        // corner radius to match native window behavior.
-        let window_radius = if window.is_maximized() {
-            px(0.0)
-        } else {
-            px(12.0)
-        };
+        let window_radius = frame_radius(window.is_maximized() || window.is_fullscreen());
         let custom_window_controls = cfg!(target_os = "windows")
             || matches!(window.window_decorations(), Decorations::Client { .. });
         let active_doc = self.active_doc();
@@ -2321,11 +2323,7 @@ impl AuroraApp {
 
     fn render_fixed_viewer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette.clone();
-        let window_radius = if window.is_maximized() {
-            px(0.0)
-        } else {
-            px(12.0)
-        };
+        let window_radius = frame_radius(window.is_maximized() || window.is_fullscreen());
         let scale_factor = window.scale_factor();
         let sidebar_open = self.sidebar_open;
         let side_tab = self.pdf_side_tab;
@@ -3129,7 +3127,7 @@ impl AuroraApp {
 
     fn render_epub_viewer(&mut self, maximized: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette.clone();
-        let window_radius = if maximized { px(0.0) } else { px(12.0) };
+        let window_radius = frame_radius(maximized);
         let sidebar_open = self.sidebar_open;
         let paper = self.settings.epub_paper;
         let layout_mode = self.settings.epub_layout;
@@ -3626,7 +3624,7 @@ impl AuroraApp {
 
     fn render_ai_workspace(&mut self, maximized: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
-        let window_radius = if maximized { px(0.0) } else { px(12.0) };
+        let window_radius = frame_radius(maximized);
         let active_provider = self.settings.active_provider;
         let visible_providers = self.settings.visible_providers();
         let pill_font = self.effective_ui_font();
@@ -5828,7 +5826,7 @@ impl AuroraApp {
 impl Render for AuroraApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette.clone();
-        let maximized = window.is_maximized();
+        let maximized = window.is_maximized() || window.is_fullscreen();
         let active_doc_kind = self.active_doc().map(|d| d.is_fixed());
         let entity_for_split = cx.entity().clone();
         let entity_for_zoom_wheel = cx.entity().clone();
@@ -5845,7 +5843,7 @@ impl Render for AuroraApp {
 
         let right_panel_open = self.right_panel_open();
         let right_panel: Option<AnyElement> = if self.annotation_list_open {
-            Some(self.render_annotations_panel(cx))
+            Some(self.render_annotations_panel(maximized, cx))
         } else if self.llm_panel_open {
             Some(self.render_ai_workspace(maximized, cx).into_any_element())
         } else {
@@ -5866,7 +5864,7 @@ impl Render for AuroraApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(!cfg!(target_os = "macos"), |el| el.rounded(if maximized { px(0.0) } else { px(12.0) }))
+            .when(!cfg!(target_os = "macos"), |el| el.rounded(frame_radius(maximized)))
             .bg(p.canvas_bg)
             .text_color(p.ink)
             .when_some(ui_font, |el, font| el.font_family(font))
@@ -6216,11 +6214,11 @@ mod tests {
     #[test]
     fn detects_pdf_panel_hit_area() {
         let bounds = Bounds {
-            origin: Point::new(px(180.0), px(52.0)),
+            origin: Point::new(px(180.0), px(TOOLBAR_HEIGHT)),
             size: gpui::size(px(620.0), px(740.0)),
         };
         assert!(is_in_pdf_panel(Point::new(px(400.0), px(300.0)), bounds));
-        assert!(is_in_pdf_panel(Point::new(px(180.0), px(52.0)), bounds));
+        assert!(is_in_pdf_panel(Point::new(px(180.0), px(TOOLBAR_HEIGHT)), bounds));
         assert!(!is_in_pdf_panel(Point::new(px(100.0), px(300.0)), bounds));
         assert!(!is_in_pdf_panel(Point::new(px(900.0), px(300.0)), bounds));
         assert!(!is_in_pdf_panel(Point::new(px(400.0), px(20.0)), bounds));
