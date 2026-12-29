@@ -253,6 +253,7 @@ struct CapturedCrop {
 
 #[derive(Debug, Clone)]
 struct EpubTextSelection {
+    automatic: bool,
     chapter_idx: usize,
     block_idx: usize,
     start: usize,
@@ -1630,6 +1631,7 @@ impl AuroraApp {
                     if start < end {
                         let slice = text[start..end].to_string();
                         self.epub_selection = Some(EpubTextSelection {
+                            automatic: false,
                             chapter_idx: key.0,
                             block_idx: key.1,
                             start,
@@ -2983,47 +2985,34 @@ impl AuroraApp {
                                             if this.capture_mode {
                                                 return;
                                             }
-                                            let existing = this
-                                                .pdf_selection
-                                                .as_ref()
-                                                .filter(|s| s.page_number == page_num)
-                                                .and_then(|s| s.selection.as_ref())
-                                                .map(|s| s.text.trim().to_string())
-                                                .filter(|t| !t.is_empty());
+                                            // Only a drag should take precedence over a new right click.
+                                            let existing = this.pdf_selection.as_ref().filter(|s| {
+                                                s.page_number == page_num && s.start_norm != s.current_norm
+                                            }).and_then(|s| s.selection.as_ref());
 
-                                            let selected_text = if let Some(t) = existing {
-                                                t
-                                            } else if let Some(norm) =
-                                                this.handle_page_norm_pos(page_num, ev.position)
-                                            {
-                                                let probe = NormRect {
-                                                    x: (norm.0 - 0.03).max(0.0),
-                                                    y: (norm.1 - 0.015).max(0.0),
-                                                    w: 0.06,
-                                                    h: 0.03,
-                                                };
-                                                if let Some(OpenDocState::Fixed { handle, .. }) =
-                                                    this.active_doc()
-                                                {
-                                                    handle
-                                                        .select_text_in_rect(page_num, probe)
-                                                        .map(|s| {
-                                                            let txt = s.text.trim().to_string();
-                                                            this.pdf_selection =
-                                                                Some(PdfDragSelection {
-                                                                    page_number: page_num,
-                                                                    start_norm: norm,
-                                                                    current_norm: norm,
-                                                                    selection: Some(s),
-                                                                });
-                                                            txt
-                                                        })
-                                                        .unwrap_or_default()
-                                                } else {
-                                                    String::new()
-                                                }
+                                            let selected_text = if let Some(selection) = existing {
+                                                selection.text.trim().to_owned()
                                             } else {
-                                                String::new()
+                                                let Some(norm) = this.handle_page_norm_pos(page_num, ev.position) else {
+                                                    return;
+                                                };
+                                                let Some(OpenDocState::Fixed { handle, .. }) = this.active_doc() else {
+                                                    return;
+                                                };
+                                                let Some(word) = handle.select_word_at_point(page_num, norm) else {
+                                                    this.pdf_selection = None;
+                                                    this.context_menu = None;
+                                                    cx.notify();
+                                                    return;
+                                                };
+                                                let text = word.text.trim().to_owned();
+                                                this.pdf_selection = Some(PdfDragSelection {
+                                                    page_number: page_num,
+                                                    start_norm: norm,
+                                                    current_norm: norm,
+                                                    selection: Some(word),
+                                                });
+                                                text
                                             };
 
                                             if !selected_text.is_empty() {
@@ -3471,6 +3460,7 @@ impl AuroraApp {
                                                 this.epub_drag_selecting = true;
                                                 this.epub_anchor_byte = Some(byte_idx);
                                                 this.epub_selection = Some(EpubTextSelection {
+                                                    automatic: false,
                                                     chapter_idx: ch_idx,
                                                     block_idx: b_idx,
                                                     start: byte_idx,
@@ -3488,29 +3478,34 @@ impl AuroraApp {
                                         .on_mouse_down(
                                             MouseButton::Right,
                                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                                let selected = this
-                                                    .epub_selection
-                                                    .as_ref()
-                                                    .filter(|s| s.chapter_idx == ch_idx && s.block_idx == b_idx && !s.text.trim().is_empty())
-                                                    .map(|s| s.text.trim().to_string())
-                                                    .unwrap_or_else(|| {
-                                                        // If user right-clicked directly, highlight the hovered sentence/word or block.
-                                                        let (s, e, token) = extract_token_at_pos(
-                                                            &text_for_right,
-                                                            this.epub_block_layouts
-                                                                .borrow()
-                                                                .get(&(ch_idx, b_idx))
-                                                                .and_then(|(l, _)| l.index_for_position(ev.position).ok()),
-                                                        );
-                                                        this.epub_selection = Some(EpubTextSelection {
-                                                            chapter_idx: ch_idx,
-                                                            block_idx: b_idx,
-                                                            start: s,
-                                                            end: e,
-                                                            text: token.clone(),
-                                                        });
-                                                        token
+                                                let existing = this.epub_selection.as_ref().filter(|s| {
+                                                    !s.automatic && s.chapter_idx == ch_idx && s.block_idx == b_idx
+                                                        && !s.text.trim().is_empty()
+                                                });
+                                                let selected = if let Some(selection) = existing {
+                                                    selection.text.trim().to_owned()
+                                                } else {
+                                                    let range = this.epub_block_layouts.borrow()
+                                                        .get(&(ch_idx, b_idx))
+                                                        .and_then(|(layout, _)| layout.index_for_position(ev.position).ok())
+                                                        .and_then(|i| crate::pdf_engine::word_range(&text_for_right, i));
+                                                    let Some(range) = range else {
+                                                        this.epub_selection = None;
+                                                        this.context_menu = None;
+                                                        cx.notify();
+                                                        return;
+                                                    };
+                                                    let token = text_for_right[range.clone()].to_owned();
+                                                    this.epub_selection = Some(EpubTextSelection {
+                                                        automatic: true,
+                                                        chapter_idx: ch_idx,
+                                                        block_idx: b_idx,
+                                                        start: range.start,
+                                                        end: range.end,
+                                                        text: token.clone(),
                                                     });
+                                                    token
+                                                };
 
                                                 if !selected.trim().is_empty() {
                                                     cx.stop_propagation();
@@ -4216,7 +4211,6 @@ impl AuroraApp {
             .bg(p.card_bg)
             .border_1()
             .border_color(p.with_alpha(p.accent, 0.30))
-            .shadow_md()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(self.render_annotation_actions(cx))
             .child(
@@ -6082,43 +6076,6 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
         i -= 1;
     }
     i
-}
-
-fn extract_token_at_pos(s: &str, byte_idx: Option<usize>) -> (usize, usize, String) {
-    if s.is_empty() {
-        return (0, 0, String::new());
-    }
-    let Some(raw_pos) = byte_idx else {
-        return (0, s.len(), s.trim().to_string());
-    };
-    let pos = clamp_char_boundary(s, raw_pos);
-    let is_sep = |c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                ',' | '.' | ';' | ':' | '!' | '?' | '，' | '。' | '；' | '：' | '！' | '？' | '(' | ')' | '（' | '）' | '"' | '\'' | '「' | '」'
-            )
-    };
-
-    let mut start = pos;
-    for (idx, ch) in s[..pos].char_indices().rev() {
-        if is_sep(ch) {
-            break;
-        }
-        start = idx;
-    }
-    let mut end = pos;
-    for (rel, ch) in s[pos..].char_indices() {
-        if is_sep(ch) {
-            break;
-        }
-        end = pos + rel + ch.len_utf8();
-    }
-    if start < end {
-        (start, end, s[start..end].to_string())
-    } else {
-        (0, s.len(), s.trim().to_string())
-    }
 }
 
 fn rgba_bg(r: u8, g: u8, b: u8, a: f32) -> gpui::Rgba {

@@ -44,6 +44,17 @@ pub struct PdfTextSelection {
     pub line_rects: Vec<NormRect>,
 }
 
+/// Byte offsets into rendered text. Spaces and punctuation are not selectable words.
+pub(crate) fn word_range(text: &str, offset: usize) -> Option<std::ops::Range<usize>> {
+    static WORD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    WORD.get_or_init(|| {
+        regex::Regex::new(r"\p{Han}+|[\p{L}\p{M}\d--\p{Han}]+(?:['’-][\p{L}\p{M}\d--\p{Han}]+)*").unwrap()
+    })
+    .find_iter(text)
+    .find(|m| m.range().contains(&offset))
+    .map(|m| m.range())
+}
+
 #[derive(Clone)]
 pub struct RenderedPageBitmap {
     pub render_image: Arc<RenderImage>,
@@ -293,6 +304,17 @@ impl FixedDocumentHandle {
             return None;
         };
         platform::select_text_between_points(bytes, page_number, start_norm, end_norm)
+    }
+
+    pub(crate) fn select_word_at_point(
+        &self,
+        page_number: usize,
+        point: (f32, f32),
+    ) -> Option<PdfTextSelection> {
+        let Backend::Pdf(bytes) = &self.backend else {
+            return None;
+        };
+        platform::select_word_at_point(bytes, page_number, point)
     }
 
     /// Selects text inside a normalized `[0.0, 1.0]` top-left rectangle on a 1-based PDF page.
@@ -887,6 +909,45 @@ mod platform {
         page_number: usize,
         norm_rect: NormRect,
     ) -> Option<PdfTextSelection> {
+        select_on_page(bytes, page_number, |page, bounds| unsafe {
+            let rect = CGRect {
+                origin: CGPoint {
+                    x: bounds.origin.x + norm_rect.x as f64 * bounds.size.width,
+                    y: bounds.origin.y
+                        + (1.0 - (norm_rect.y + norm_rect.h) as f64) * bounds.size.height,
+                },
+                size: CGSize {
+                    width: (norm_rect.w as f64 * bounds.size.width).max(2.0),
+                    height: (norm_rect.h as f64 * bounds.size.height).max(2.0),
+                },
+            };
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, CGRect) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            send(page, sel("selectionForRect:"), rect)
+        })
+    }
+
+    pub(super) fn select_word_at_point(
+        bytes: &[u8],
+        page_number: usize,
+        (x, y): (f32, f32),
+    ) -> Option<PdfTextSelection> {
+        select_on_page(bytes, page_number, |page, bounds| unsafe {
+            let point = CGPoint {
+                x: bounds.origin.x + x as f64 * bounds.size.width,
+                y: bounds.origin.y + (1.0 - y as f64) * bounds.size.height,
+            };
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, CGPoint) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            send(page, sel("selectionForWordAtPoint:"), point)
+        })
+    }
+
+    fn select_on_page(
+        bytes: &[u8],
+        page_number: usize,
+        select: impl FnOnce(*mut c_void, CGRect) -> *mut c_void,
+    ) -> Option<PdfTextSelection> {
         let idx = page_number.checked_sub(1)?;
         objc2::rc::autoreleasepool(|_| unsafe {
             let pdf_doc = open_pdfkit_document(bytes);
@@ -902,12 +963,6 @@ mod platform {
                 *mut c_void,
                 isize,
             ) -> CGRect = std::mem::transmute(objc_msgSend as *const c_void);
-            let send_rect_sel: unsafe extern "C" fn(
-                *mut c_void,
-                *mut c_void,
-                CGRect,
-            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
-
             let count = send_usize(pdf_doc, sel("pageCount"));
             if idx >= count {
                 release_objc(pdf_doc);
@@ -928,19 +983,7 @@ mod platform {
                 return None;
             }
 
-            let pdf_rect = CGRect {
-                origin: CGPoint {
-                    x: box_rect.origin.x + norm_rect.x as f64 * box_rect.size.width,
-                    y: box_rect.origin.y
-                        + (1.0 - (norm_rect.y + norm_rect.h) as f64) * box_rect.size.height,
-                },
-                size: CGSize {
-                    width: (norm_rect.w as f64 * box_rect.size.width).max(2.0),
-                    height: (norm_rect.h as f64 * box_rect.size.height).max(2.0),
-                },
-            };
-
-            let selection = send_rect_sel(page, sel("selectionForRect:"), pdf_rect);
+            let selection = select(page, box_rect);
             let parsed = extract_selection_lines(selection, page, box_rect);
             release_objc(pdf_doc);
             parsed.filter(|s| !s.text.trim().is_empty())
@@ -1039,6 +1082,26 @@ mod tests {
         let size = objects.len() + 1;
         writeln!(pdf, "xref\n0 {size}\n{xref}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{offset}\n%%EOF").unwrap();
         pdf.into_bytes()
+    }
+
+    #[test]
+    fn context_words_use_utf8_offsets_and_skip_blank_space() {
+        let text = "湖泊研究GPUI，don't re-read";
+        for (pos, expected) in [(3, "湖泊研究"), (14, "GPUI"), (22, "don't"), (29, "re-read")] {
+            assert_eq!(&text[word_range(text, pos).unwrap()], expected);
+        }
+        for pos in [16, 24, text.len()] {
+            assert!(word_range(text, pos).is_none());
+        }
+    }
+
+    #[test]
+    fn context_word_does_not_capture_nearby_words_or_blank_space() {
+        let doc = PdfDocumentHandle::from_bytes(sample_pdf_bytes()).unwrap();
+        let selection = doc.select_word_at_point(1, (0.35, 0.135)).unwrap();
+        assert_eq!(selection.text, "AuroraPDF");
+        assert!(!selection.line_rects.is_empty());
+        assert!(doc.select_word_at_point(1, (0.90, 0.135)).is_none());
     }
 
     #[test]

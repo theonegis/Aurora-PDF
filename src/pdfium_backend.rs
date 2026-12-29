@@ -307,6 +307,39 @@ pub(super) fn select_text_between_points(
     )
 }
 
+pub(super) fn select_word_at_point(
+    source: &Source,
+    number: usize,
+    (x, y): (f32, f32),
+) -> Option<PdfTextSelection> {
+    select(
+        source,
+        number,
+        |chars| {
+            let hit = chars.iter().position(|glyph| {
+                glyph.rect.is_some_and(|r| {
+                    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+                })
+            })?;
+            // Limit the search to this run. PDFium returns glyph indices, not UTF-8 offsets.
+            let mut start = hit;
+            while start > 0 && !chars[start - 1].ch.is_whitespace() {
+                start -= 1;
+            }
+            let run: String = chars[start..]
+                .iter()
+                .take_while(|g| !g.ch.is_whitespace())
+                .map(|g| g.ch)
+                .collect();
+            let offset = run.char_indices().nth(hit - start)?.0;
+            let range = super::word_range(&run, offset)?;
+            let first = start + run[..range.start].chars().count();
+            Some((first, first + run[range].chars().count() - 1))
+        },
+        |_| true,
+    )
+}
+
 pub(super) fn select_text_in_rect(
     source: &Source,
     number: usize,

@@ -511,6 +511,7 @@ dependencies = [
  "open",
  "pdfium-render",
  "raw-window-handle",
+ "regex",
  "reqwest",
  "rfd",
  "roxmltree",
