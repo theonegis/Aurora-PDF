@@ -2219,36 +2219,6 @@ impl AuroraApp {
             }))
     }
 
-    fn choice_btn(
-        &self,
-        id: impl Into<gpui::ElementId>,
-        label: &'static str,
-        active: bool,
-        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> gpui::Stateful<gpui::Div> {
-        let p = &self.palette;
-        div()
-            .id(id.into())
-            .flex()
-            .items_center()
-            .justify_center()
-            .py(px(6.0))
-            .text_size(px(12.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.soft_ink)
-            .when(active, |el| {
-                el.bg(p.soft_accent)
-                    .text_color(if p.is_dark { p.ink } else { p.accent_deep })
-                    .font_weight(FontWeight::BOLD)
-            })
-            .when(!active, |el| {
-                el.hover(|s| s.bg(p.with_alpha(p.accent, 0.08)).text_color(p.ink))
-            })
-            .cursor_pointer()
-            .on_click(on_click)
-            .child(label)
-    }
-
     pub(super) fn toolbar_group(&self) -> gpui::Div {
         div()
             .flex()
@@ -3722,24 +3692,42 @@ impl AuroraApp {
                             .min_w_0()
                             .flex()
                             .items_center()
+                            .gap(px(3.0))
                             .overflow_x_scroll()
-                            .child(self.button_group(visible_providers.into_iter().map(|provider| {
-                                self.choice_btn(
-                                    SharedString::from(format!("provider-{}", provider.as_str())),
-                                    provider.label(),
-                                    active_provider == provider,
-                                    cx.listener(move |this, _, _, cx| {
+                            .children(visible_providers.into_iter().map(|provider| {
+                                let active = active_provider == provider;
+                                div()
+                                    .id(SharedString::from(format!("provider-{}", provider.as_str())))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .h(px(30.0))
+                                    .flex_shrink_0()
+                                    .px(px(7.0))
+                                    .rounded(px(7.0))
+                                    .border_1()
+                                    .border_color(if active {
+                                        p.with_alpha(p.accent, 0.28)
+                                    } else {
+                                        gpui::transparent_black().into()
+                                    })
+                                    .bg(if active {
+                                        p.card_bg
+                                    } else {
+                                        gpui::transparent_black().into()
+                                    })
+                                    .text_size(px(12.5))
+                                    .line_height(px(20.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if active { p.accent } else { p.soft_ink })
+                                    .when_some(pill_font.clone(), |el, font| el.font_family(font))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.soft_accent).text_color(p.ink))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_provider(provider, cx);
-                                    }),
-                                )
-                                .h(px(30.0))
-                                .flex_shrink_0()
-                                .px(px(7.0))
-                                .py(px(0.0))
-                                .text_size(px(12.5))
-                                .line_height(px(20.0))
-                                .when_some(pill_font.clone(), |el, font| el.font_family(font))
-                            }))),
+                                    }))
+                                    .child(provider.label())
+                            })),
                     )
                     .child(
                         div()
@@ -4528,50 +4516,64 @@ impl AuroraApp {
                                     .child(active_theme_label.to_string()),
                             ),
                     )
-                    .child(self.button_group(AURORA_THEMES.iter().map(|theme| {
-                        let selected =
-                            !self.settings.use_custom_accent && self.settings.theme == theme.id;
-                        let (r, g, b) = parse_hex_rgb(theme.color).unwrap_or((52, 142, 155));
-                        let swatch_color = rgb_u8(r, g, b);
-                        let tid = theme.id;
+                    .child(
                         div()
-                            .id(SharedString::from(format!("swatch-{}", theme.label)))
-                            .flex_auto()
-                            .py(px(4.0))
-                            .when(selected, |el| el.bg(p.soft_accent))
-                            .when(!selected, |el| {
-                                el.hover(|s| s.bg(p.with_alpha(p.accent, 0.08)))
-                            })
                             .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(3.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.theme = tid;
-                                this.settings.use_custom_accent = false;
-                                this.apply_settings_change(cx);
-                            }))
-                            .child(
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .children(AURORA_THEMES.iter().map(|theme| {
+                                let selected =
+                                    !self.settings.use_custom_accent && self.settings.theme == theme.id;
+                                let (r, g, b) = parse_hex_rgb(theme.color).unwrap_or((52, 142, 155));
+                                let swatch_color = rgb_u8(r, g, b);
+                                let tid = theme.id;
                                 div()
-                                    .size(px(18.0))
-                                    .rounded(px(6.0))
-                                    .bg(swatch_color)
+                                    .id(SharedString::from(format!("swatch-{}", theme.label)))
+                                    .w(px(40.0))
+                                    .py(px(4.0))
+                                    .rounded(px(8.0))
                                     .border_1()
-                                    .border_color(rgb(0xffffff)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(if selected { p.ink } else { p.muted })
-                                    .font_weight(if selected {
-                                        FontWeight::BOLD
+                                    .border_color(if selected {
+                                        p.with_alpha(p.accent, 0.35)
                                     } else {
-                                        FontWeight::NORMAL
+                                        gpui::transparent_black().into()
                                     })
-                                    .child(theme.label),
-                            )
-                    })))
+                                    .bg(if selected {
+                                        p.soft_accent
+                                    } else {
+                                        gpui::transparent_black().into()
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.theme = tid;
+                                        this.settings.use_custom_accent = false;
+                                        this.apply_settings_change(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(18.0))
+                                            .rounded(px(6.0))
+                                            .bg(swatch_color)
+                                            .border_1()
+                                            .border_color(rgb(0xffffff)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(if selected { p.ink } else { p.muted })
+                                            .font_weight(if selected {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .child(theme.label),
+                                    )
+                            })),
+                    )
                     .child(
                         div()
                             .px(px(10.0))
