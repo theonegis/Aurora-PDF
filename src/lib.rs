@@ -8,6 +8,8 @@ mod gestures;
 mod ofd_engine;
 pub mod pdf_engine;
 pub mod webview_manager;
+#[cfg(target_os = "linux")]
+mod startup;
 
 use app_view::{init_keybindings, AuroraApp};
 #[cfg(target_os = "macos")]
@@ -57,7 +59,7 @@ pub fn run() {
                 // StartupWMClass 保持一致，否则任务栏无法正确关联图标。
                 app_id: Some("aurora-pdf".into()),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("AuroraPDF".into()),
+                    title: Some(webview_manager::MAIN_WINDOW_TITLE.into()),
                     // Linux/Windows 使用自绘标题栏与窗口按钮；macOS 保留原生交通灯。
                     appears_transparent: !cfg!(target_os = "macos"),
                     // 由 AppKit 根据原生标题栏高度布局三个窗口按钮。
@@ -76,13 +78,16 @@ pub fn run() {
                 ..Default::default()
             };
 
-            let main_window = cx
-                .open_window(options, |window, cx| {
+            let settings = config::load_settings();
+            #[cfg(target_os = "linux")]
+            let palette = config::ThemePalette::from_settings(&settings);
+            let open = || {
+                cx.open_window(options, |window, cx| {
                     // Linux 上 GPUI 不会自动写 X11 `_NET_WM_NAME`；显式设置窗口
                     // 标题，供 WebKitGTK 子 WebView 定位父窗口。
                     #[cfg(target_os = "linux")]
                     window.set_window_title(crate::webview_manager::MAIN_WINDOW_TITLE);
-                    let app_view = cx.new(|cx| AuroraApp::new(window, cx));
+                    let app_view = cx.new(|cx| AuroraApp::with_settings(window, cx, settings));
                     let weak_app = app_view.downgrade();
                     window.on_window_should_close(cx, move |_, cx| {
                         weak_app
@@ -92,7 +97,12 @@ pub fn run() {
                     app_view.read(cx).focus_handle(cx).focus(window);
                     cx.new(|cx| Root::new(app_view, window, cx))
                 })
-                .expect("failed to open AuroraPDF main window");
+                .expect("failed to open AuroraPDF main window")
+            };
+            #[cfg(target_os = "linux")]
+            let main_window = startup::open(&palette, open);
+            #[cfg(not(target_os = "linux"))]
+            let main_window = open();
 
             // 独立登录窗口不应在阅读器关闭后继续维持应用进程。
             cx.on_window_closed(move |cx| {

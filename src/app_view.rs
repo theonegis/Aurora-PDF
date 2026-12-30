@@ -447,7 +447,14 @@ impl Focusable for AuroraApp {
 
 impl AuroraApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let settings = load_settings();
+        Self::with_settings(window, cx, load_settings())
+    }
+
+    pub(crate) fn with_settings(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        settings: AppSettings,
+    ) -> Self {
         let palette = ThemePalette::from_settings(&settings);
         sync_gpui_component_theme(&palette, cx);
 
