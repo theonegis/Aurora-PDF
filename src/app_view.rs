@@ -1886,26 +1886,28 @@ impl AuroraApp {
                                     cx.notify();
                                 }),
                             ))
-                            .child(self.toolbar_icon_btn(
-                                "toolbar-toggle-llm",
-                                "icons/phosphor-regular/robot.svg",
-                                "显示/隐藏 LLM 面板",
-                                llm_panel_open,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.toggle_llm_panel(cx);
-                                }),
-                            ))
-                            .child(self.toolbar_icon_btn(
-                                "toolbar-toggle-annotations",
-                                "icons/phosphor-regular/notebook.svg",
-                                "显示/隐藏批注面板",
-                                annotations_panel_open,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.toggle_annotations_panel(cx);
-                                }),
-                            )),
+                            .child(self.button_group([
+                                self.toolbar_icon_btn(
+                                    "toolbar-toggle-llm",
+                                    "icons/phosphor-regular/robot.svg",
+                                    "显示/隐藏 LLM 面板",
+                                    llm_panel_open,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_llm_panel(cx);
+                                    }),
+                                ),
+                                self.toolbar_icon_btn(
+                                    "toolbar-toggle-annotations",
+                                    "icons/phosphor-regular/notebook.svg",
+                                    "显示/隐藏批注面板",
+                                    annotations_panel_open,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_annotations_panel(cx);
+                                    }),
+                                ),
+                            ])),
                     )
                     .child(div().w(px(1.0)).h(px(20.0)).bg(p.line))
                     // Group 2: Zoom Controls [放大, 适合页面, 缩小]
@@ -1946,33 +1948,35 @@ impl AuroraApp {
                     // Group 3: Context Mode [划词, 截图]
                     .child(
                         self.toolbar_group()
-                            .child(self.toolbar_icon_btn(
-                                "pdf-mode-select",
-                                "icons/phosphor-regular/cursor-text.svg",
-                                "划词模式",
-                                has_doc && !is_ofd && !self.capture_mode,
-                                !has_doc || is_ofd,
-                                cx.listener(|this, _, _, cx| {
-                                    this.capture_mode = false;
-                                    this.crop_drag = None;
-                                    this.captured_crop = None;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(self.toolbar_icon_btn(
-                                "pdf-mode-capture",
-                                "icons/phosphor-regular/selection.svg",
-                                "区域截图模式 (⌘⇧A)",
-                                is_fixed && self.capture_mode,
-                                !is_fixed,
-                                cx.listener(|this, _, _, cx| {
-                                    this.capture_mode = true;
-                                    this.pdf_selection = None;
-                                    this.crop_drag = None;
-                                    this.captured_crop = None;
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(self.button_group([
+                                self.toolbar_icon_btn(
+                                    "pdf-mode-select",
+                                    "icons/phosphor-regular/cursor-text.svg",
+                                    "划词模式",
+                                    has_doc && !is_ofd && !self.capture_mode,
+                                    !has_doc || is_ofd,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.capture_mode = false;
+                                        this.crop_drag = None;
+                                        this.captured_crop = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                                self.toolbar_icon_btn(
+                                    "pdf-mode-capture",
+                                    "icons/phosphor-regular/selection.svg",
+                                    "区域截图模式 (⌘⇧A)",
+                                    is_fixed && self.capture_mode,
+                                    !is_fixed,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.capture_mode = true;
+                                        this.pdf_selection = None;
+                                        this.crop_drag = None;
+                                        this.captured_crop = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ])),
                     )
                     // Group 4: Annotation Actions [高亮 ▾, 下划线, 批注]
                     .child(self.render_annotation_toolbar(cx)),
@@ -2188,6 +2192,61 @@ impl AuroraApp {
                 }))),
             ))
             .into_any_element()
+    }
+
+    /// Join existing buttons while preserving their click, tooltip and disabled behavior.
+    fn button_group<I>(&self, buttons: I) -> gpui::Div
+    where
+        I: IntoIterator<Item = gpui::Stateful<gpui::Div>>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let p = &self.palette;
+        let buttons = buttons.into_iter();
+        let count = buttons.len();
+        div()
+            .flex()
+            .flex_shrink_0()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.card_bg)
+            .children(buttons.enumerate().map(|(index, button)| {
+                button
+                    .rounded(px(0.0))
+                    .when(index == 0, |el| el.rounded_l(px(7.0)))
+                    .when(index + 1 == count, |el| el.rounded_r(px(7.0)))
+                    .when(index > 0, |el| el.border_l_1().border_color(p.line))
+            }))
+    }
+
+    fn choice_btn(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: &'static str,
+        active: bool,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = &self.palette;
+        div()
+            .id(id.into())
+            .flex()
+            .items_center()
+            .justify_center()
+            .py(px(6.0))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.soft_ink)
+            .when(active, |el| {
+                el.bg(p.soft_accent)
+                    .text_color(if p.is_dark { p.ink } else { p.accent_deep })
+                    .font_weight(FontWeight::BOLD)
+            })
+            .when(!active, |el| {
+                el.hover(|s| s.bg(p.with_alpha(p.accent, 0.08)).text_color(p.ink))
+            })
+            .cursor_pointer()
+            .on_click(on_click)
+            .child(label)
     }
 
     pub(super) fn toolbar_group(&self) -> gpui::Div {
@@ -3663,42 +3722,24 @@ impl AuroraApp {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(3.0))
                             .overflow_x_scroll()
-                            .children(visible_providers.into_iter().map(|provider| {
-                                let active = active_provider == provider;
-                                div()
-                                    .id(SharedString::from(format!("provider-{}", provider.as_str())))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .h(px(30.0))
-                                    .flex_shrink_0()
-                                    .px(px(7.0))
-                                    .rounded(px(7.0))
-                                    .border_1()
-                                    .border_color(if active {
-                                        p.with_alpha(p.accent, 0.28)
-                                    } else {
-                                        gpui::transparent_black().into()
-                                    })
-                                    .bg(if active {
-                                        p.card_bg
-                                    } else {
-                                        gpui::transparent_black().into()
-                                    })
-                                    .text_size(px(12.5))
-                                    .line_height(px(20.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if active { p.accent } else { p.soft_ink })
-                                    .when_some(pill_font.clone(), |el, font| el.font_family(font))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(p.soft_accent).text_color(p.ink))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                            .child(self.button_group(visible_providers.into_iter().map(|provider| {
+                                self.choice_btn(
+                                    SharedString::from(format!("provider-{}", provider.as_str())),
+                                    provider.label(),
+                                    active_provider == provider,
+                                    cx.listener(move |this, _, _, cx| {
                                         this.select_provider(provider, cx);
-                                    }))
-                                    .child(provider.label())
-                            })),
+                                    }),
+                                )
+                                .h(px(30.0))
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(0.0))
+                                .text_size(px(12.5))
+                                .line_height(px(20.0))
+                                .when_some(pill_font.clone(), |el, font| el.font_family(font))
+                            }))),
                     )
                     .child(
                         div()
@@ -4487,64 +4528,50 @@ impl AuroraApp {
                                     .child(active_theme_label.to_string()),
                             ),
                     )
-                    .child(
+                    .child(self.button_group(AURORA_THEMES.iter().map(|theme| {
+                        let selected =
+                            !self.settings.use_custom_accent && self.settings.theme == theme.id;
+                        let (r, g, b) = parse_hex_rgb(theme.color).unwrap_or((52, 142, 155));
+                        let swatch_color = rgb_u8(r, g, b);
+                        let tid = theme.id;
                         div()
+                            .id(SharedString::from(format!("swatch-{}", theme.label)))
+                            .flex_auto()
+                            .py(px(4.0))
+                            .when(selected, |el| el.bg(p.soft_accent))
+                            .when(!selected, |el| {
+                                el.hover(|s| s.bg(p.with_alpha(p.accent, 0.08)))
+                            })
                             .flex()
-                            .flex_wrap()
-                            .gap(px(4.0))
-                            .children(AURORA_THEMES.iter().map(|theme| {
-                                let selected =
-                                    !self.settings.use_custom_accent && self.settings.theme == theme.id;
-                                let (r, g, b) = parse_hex_rgb(theme.color).unwrap_or((52, 142, 155));
-                                let swatch_color = rgb_u8(r, g, b);
-                                let tid = theme.id;
+                            .flex_col()
+                            .items_center()
+                            .gap(px(3.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.theme = tid;
+                                this.settings.use_custom_accent = false;
+                                this.apply_settings_change(cx);
+                            }))
+                            .child(
                                 div()
-                                    .id(SharedString::from(format!("swatch-{}", theme.label)))
-                                    .w(px(40.0))
-                                    .py(px(4.0))
-                                    .rounded(px(8.0))
+                                    .size(px(18.0))
+                                    .rounded(px(6.0))
+                                    .bg(swatch_color)
                                     .border_1()
-                                    .border_color(if selected {
-                                        p.with_alpha(p.accent, 0.35)
+                                    .border_color(rgb(0xffffff)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(if selected { p.ink } else { p.muted })
+                                    .font_weight(if selected {
+                                        FontWeight::BOLD
                                     } else {
-                                        gpui::transparent_black().into()
+                                        FontWeight::NORMAL
                                     })
-                                    .bg(if selected {
-                                        p.soft_accent
-                                    } else {
-                                        gpui::transparent_black().into()
-                                    })
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(3.0))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.settings.theme = tid;
-                                        this.settings.use_custom_accent = false;
-                                        this.apply_settings_change(cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .size(px(18.0))
-                                            .rounded(px(6.0))
-                                            .bg(swatch_color)
-                                            .border_1()
-                                            .border_color(rgb(0xffffff)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(if selected { p.ink } else { p.muted })
-                                            .font_weight(if selected {
-                                                FontWeight::BOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .child(theme.label),
-                                    )
-                            })),
-                    )
+                                    .child(theme.label),
+                            )
+                    })))
                     .child(
                         div()
                             .px(px(10.0))

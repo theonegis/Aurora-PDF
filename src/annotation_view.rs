@@ -825,7 +825,7 @@ impl AuroraApp {
                             .text_color(p.soft_ink)
                             .child("高亮"),
                     )
-                    .children(HighlightColor::OPTIONS.into_iter().enumerate().map(
+                    .child(self.button_group(HighlightColor::OPTIONS.into_iter().enumerate().map(
                         |(index, color)| {
                             self.annotation_button(
                                 ("annotation-highlight", index),
@@ -836,7 +836,7 @@ impl AuroraApp {
                                 cx,
                             )
                         },
-                    )),
+                    ))),
             )
             .child(div().flex().items_center().gap(px(4.0)).child(
                 self.annotation_button(
@@ -858,18 +858,18 @@ impl AuroraApp {
         kind: AnnotationKind,
         enabled: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let p = &self.palette;
         div()
             .id(id.into())
             .h(px(24.0))
             .px(px(7.0))
-            .rounded(px(5.0))
             .flex()
             .items_center()
             .gap(px(4.0))
-            .border_1()
-            .border_color(p.line)
+            .when(swatch.is_none(), |el| {
+                el.rounded(px(5.0)).border_1().border_color(p.line)
+            })
             .text_size(px(12.0))
             .text_color(if enabled { p.ink } else { p.muted })
             .when_some(swatch, |el, color| {
@@ -884,7 +884,6 @@ impl AuroraApp {
                     }))
             })
             .when(!enabled, |el| el.opacity(0.55))
-            .into_any_element()
     }
 
     pub(super) fn render_annotations_panel(
