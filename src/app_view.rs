@@ -1748,7 +1748,7 @@ impl AuroraApp {
                     .min_w_0()
                     .child(
                         caption.brand(
-                            "aurora.svg".into(),
+                            "icons/128x128.png".into(),
                             crate::webview_manager::MAIN_WINDOW_TITLE,
                             !has_doc || window.viewport_size().width >= px(1120.0),
                         ).mr(px(8.0)),
