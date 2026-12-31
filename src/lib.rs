@@ -1,6 +1,7 @@
 mod annotations;
 pub mod app_view;
 pub mod assets;
+mod caption;
 pub mod config;
 pub mod document;
 pub mod local_llm;
@@ -68,7 +69,7 @@ pub fn run() {
                 #[cfg(target_os = "linux")]
                 window_decorations: Some(WindowDecorations::Client),
                 window_background: if cfg!(target_os = "macos") {
-                    WindowBackgroundAppearance::Blurred
+                    WindowBackgroundAppearance::Opaque
                 } else {
                     WindowBackgroundAppearance::Transparent
                 },

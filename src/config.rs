@@ -438,26 +438,10 @@ impl ThemePalette {
         }
     }
 
-    // Match AuroraTex's Mica tint. Only AppKit supplies a blurred backdrop.
-    pub fn header_stops(&self, active: bool) -> [Rgba; 2] {
-        let strength = if active { 1.0 } else { 0.32 };
-        let (base, left, right) = if self.is_dark {
-            (gpui::rgb(0x1f2026), 0.14, 0.08)
-        } else {
-            (gpui::rgb(0xf6f7fb), 0.11, 0.06)
-        };
-        let mut neighbor = gpui::Hsla::from(self.accent);
-        neighbor.h = (neighbor.h + 0.10).fract();
-        let mut stops = [
-            base.blend(self.with_alpha(self.accent, left * strength)),
-            base.blend(self.with_alpha(neighbor.into(), right * strength)),
-        ];
-        if cfg!(target_os = "macos") {
-            for stop in &mut stops {
-                stop.a = if self.is_dark { 0.88 } else { 0.86 };
-            }
-        }
-        stops
+    pub(crate) fn caption(&self, settings: &AppSettings) -> crate::caption::Caption {
+        let original = !settings.use_custom_accent
+            && matches!(settings.theme, ThemeId::Cyan | ThemeId::Black);
+        crate::caption::Caption::new(self.is_dark, (!original).then_some(self.accent))
     }
 
     pub fn with_alpha(&self, color: Rgba, alpha: f32) -> Rgba {
@@ -588,20 +572,15 @@ mod tests {
     }
 
     #[test]
-    fn header_tint_fades_without_changing_opacity() {
+    fn title_bar_uses_builtin_and_custom_accents() {
         let mut cfg = AppSettings::default();
-        for theme in [cfg.theme, ThemeId::Black] {
-            cfg.theme = theme;
-            let palette = ThemePalette::from_settings(&cfg);
-            let active = palette.header_stops(true);
-            let inactive = palette.header_stops(false);
-            assert_ne!(active, inactive);
-            assert_ne!(active[0], active[1]);
-            for (a, b) in active.into_iter().zip(inactive) {
-                assert_eq!(a.a, b.a);
-                assert_eq!(a.a < 1.0, cfg!(target_os = "macos"));
-            }
-        }
+        let caption = |cfg: &AppSettings| ThemePalette::from_settings(cfg).caption(cfg);
+        assert_eq!(caption(&cfg).tint, gpui::rgb(0xd4efea));
+        cfg.theme = ThemeId::Black;
+        assert_eq!(caption(&cfg).tint, gpui::rgb(0x214c50));
+        cfg.use_custom_accent = true;
+        cfg.custom_accent_hex = "#ff5500".into();
+        assert_ne!(caption(&cfg).tint, gpui::rgb(0x214c50));
     }
 
     #[test]

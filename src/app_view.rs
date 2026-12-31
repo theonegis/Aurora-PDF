@@ -24,8 +24,7 @@ use crate::pdf_engine::{
 };
 use crate::webview_manager::{ProviderSessionInfo, WryProviderManager, WryWebViewSlot};
 use gpui::{
-    actions, canvas, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb,
-    rgba, uniform_list, AnyElement, AnyView,
+    actions, canvas, div, img, prelude::*, px, relative, rgb, uniform_list, AnyElement, AnyView,
     App, Bounds, ClipboardItem, Context, CursorStyle, Decorations, DispatchPhase, Entity,
     FocusHandle, Focusable, FontWeight, HighlightStyle, InteractiveElement, IntoElement,
     KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Modifiers,
@@ -124,8 +123,7 @@ pub fn sync_gpui_component_theme(palette: &ThemePalette, cx: &mut App) {
     let surface_muted = palette
         .card_bg
         .blend(palette.with_alpha(palette.accent, 0.06));
-    // Keep the backdrop visible through the header only.
-    theme.colors.background = gpui::transparent_black();
+    theme.colors.background = palette.canvas_bg.into();
     theme.colors.foreground = palette.ink.into();
     theme.colors.primary = palette.accent.into();
     theme.colors.primary_active = palette.accent_deep.into();
@@ -156,6 +154,7 @@ pub fn sync_gpui_component_theme(palette: &ThemePalette, cx: &mut App) {
     theme.colors.scrollbar_thumb_hover = palette.with_alpha(palette.accent, 0.52).into();
     #[cfg(not(target_os = "macos"))]
     {
+        theme.colors.background = gpui::transparent_black();
         theme.colors.window_border = gpui::transparent_black();
     }
 }
@@ -1670,12 +1669,7 @@ impl AuroraApp {
     fn render_top_chrome(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
         let window_radius = frame_radius(window.is_maximized() || window.is_fullscreen());
-        let [left, right] = p.header_stops(window.is_window_active());
-        let (sheen, edge, stroke) = if p.is_dark {
-            (0xffffff0e, 0xffffff1a, 0xffffff1c)
-        } else {
-            (0xffffff52, 0xffffffb8, 0x00000016)
-        };
+        let caption = p.caption(&self.settings);
         let custom_window_controls = cfg!(target_os = "windows")
             || (cfg!(target_os = "linux")
                 && matches!(window.window_decorations(), Decorations::Client { .. }));
@@ -1703,26 +1697,9 @@ impl AuroraApp {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .relative()
-            .bg(linear_gradient(
-                108.0,
-                linear_color_stop(left, 0.0),
-                linear_color_stop(right, 1.0),
-            ))
+            .bg(caption.background())
             .border_b_1()
-            .border_color(rgba(stroke))
-            .child(
-                div().absolute().inset_0().rounded_t(window_radius)
-                    .bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(rgba(sheen), 0.0),
-                        linear_color_stop(rgba(0xffffff00), 1.0),
-                    )),
-            )
-            .child(
-                div().absolute().top_0().left(window_radius).right(window_radius)
-                    .h(px(1.0)).bg(rgba(edge)),
-            )
+            .border_color(caption.edge)
             .when(!cfg!(target_os = "macos"), |el| {
                 el.rounded_tl(window_radius).rounded_tr(window_radius)
             })
@@ -1769,6 +1746,13 @@ impl AuroraApp {
                     .items_center()
                     .gap(px(6.0))
                     .min_w_0()
+                    .child(
+                        caption.brand(
+                            "aurora.svg".into(),
+                            crate::webview_manager::MAIN_WINDOW_TITLE,
+                            !has_doc || window.viewport_size().width >= px(1120.0),
+                        ).mr(px(8.0)),
+                    )
                     .child(
                         div()
                             .id("doc-tabs-strip")
@@ -5944,13 +5928,8 @@ impl Render for AuroraApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when_else(
-                cfg!(target_os = "macos"),
-                |root| root.child(
-                    div().absolute().inset_0().top(px(TOOLBAR_HEIGHT)).bg(p.canvas_bg),
-                ),
-                |root| root.rounded(frame_radius(maximized)).bg(p.canvas_bg),
-            )
+            .when(!cfg!(target_os = "macos"), |el| el.rounded(frame_radius(maximized)))
+            .bg(p.canvas_bg)
             .text_color(p.ink)
             .when_some(ui_font, |el, font| el.font_family(font))
             .on_action(cx.listener(|this, _: &OpenDocumentAction, window, cx| {
