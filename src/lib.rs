@@ -2,6 +2,8 @@ mod annotations;
 pub mod app_view;
 pub mod assets;
 mod caption;
+#[cfg(target_os = "macos")]
+mod mac_buttons;
 pub mod config;
 pub mod document;
 pub mod local_llm;
@@ -62,9 +64,7 @@ pub fn run() {
                 titlebar: Some(TitlebarOptions {
                     title: Some(webview_manager::MAIN_WINDOW_TITLE.into()),
                     appears_transparent: true,
-                    traffic_light_position: cfg!(target_os = "macos").then(|| {
-                        gpui::point(px(12.0), px((app_view::TOOLBAR_HEIGHT - 14.0) / 2.0))
-                    }),
+                    traffic_light_position: None,
                 }),
                 #[cfg(target_os = "linux")]
                 window_decorations: Some(WindowDecorations::Client),

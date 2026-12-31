@@ -58,7 +58,7 @@ actions!(
 const CONTEXT_NAME: &str = "AuroraApp";
 const MIN_PDF_ZOOM: f32 = 0.5;
 const MAX_PDF_ZOOM: f32 = 3.0;
-pub(crate) const TOOLBAR_HEIGHT: f32 = 40.0;
+use crate::caption::HEIGHT as TOOLBAR_HEIGHT;
 const MIN_COMPOSER_HEIGHT: f32 = 108.0;
 const MAX_COMPOSER_HEIGHT: f32 = 360.0;
 const DEFAULT_COMPOSER_HEIGHT: f32 = 150.0;
@@ -461,6 +461,8 @@ impl AuroraApp {
         cx: &mut Context<Self>,
         settings: AppSettings,
     ) -> Self {
+        #[cfg(target_os = "macos")]
+        crate::mac_buttons::install(window, cx);
         let palette = ThemePalette::from_settings(&settings);
         sync_gpui_component_theme(&palette, cx);
 
@@ -1699,8 +1701,7 @@ impl AuroraApp {
             .gap(px(8.0))
             .bg(caption.background())
             .text_color(caption.ink)
-            .border_b_1()
-            .border_color(caption.edge)
+            .relative()
             .when(!cfg!(target_os = "macos"), |el| {
                 el.rounded_tl(window_radius).rounded_tr(window_radius)
             })
@@ -2058,6 +2059,7 @@ impl AuroraApp {
                         el.child(self.render_window_controls(window, cx))
                     }),
             )
+            .child(caption.divider())
     }
 
     /// Render client-side window controls following each platform's native conventions.
@@ -2075,9 +2077,8 @@ impl AuroraApp {
 
         // Linux/GTK Adwaita-style headerbar buttons: ~28px circle, 6px gap,
         // with a persistent translucent fill (the system theme draws one too).
-        // Windows: ~46px wide, flush square native hit targets, 12px glyphs.
-        let btn_w = if windows_style { px(46.0) } else { px(28.0) };
-        let btn_h = if windows_style { px(TOOLBAR_HEIGHT) } else { px(28.0) };
+        // Windows: flush, full-height square native hit targets, 12px glyphs.
+        let button = crate::caption::control_size(windows_style);
         let radius = if windows_style { px(0.0) } else { px(999.0) };
         let icon_size = if windows_style { px(12.0) } else { px(14.0) };
         let gap = if windows_style { px(0.0) } else { px(6.0) };
@@ -2132,8 +2133,9 @@ impl AuroraApp {
             let hover_color = if danger { close_hover } else { hover_bg };
             let mut el = div()
                 .id(id)
-                .w(btn_w)
-                .h(btn_h)
+                .w(button.width)
+                .h(button.height)
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2175,6 +2177,7 @@ impl AuroraApp {
         };
         container
             .flex()
+            .h(px(TOOLBAR_HEIGHT))
             .items_center()
             .flex_shrink_0()
             .gap(gap)
