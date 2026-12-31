@@ -62,13 +62,13 @@ pub fn run() {
                     title: Some(webview_manager::MAIN_WINDOW_TITLE.into()),
                     appears_transparent: true,
                     traffic_light_position: cfg!(target_os = "macos").then(|| {
-                        gpui::point(px(12.0), px((app_view::MAC_TITLE_HEIGHT - 14.0) / 2.0))
+                        gpui::point(px(12.0), px((app_view::TOOLBAR_HEIGHT - 14.0) / 2.0))
                     }),
                 }),
                 #[cfg(target_os = "linux")]
                 window_decorations: Some(WindowDecorations::Client),
                 window_background: if cfg!(target_os = "macos") {
-                    WindowBackgroundAppearance::Opaque
+                    WindowBackgroundAppearance::Blurred
                 } else {
                     WindowBackgroundAppearance::Transparent
                 },

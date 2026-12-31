@@ -722,7 +722,7 @@ impl AuroraApp {
             .is_some();
         div()
             .absolute()
-            .top(px(super::title_height(window) + super::TOOLBAR_HEIGHT))
+            .top(px(super::TOOLBAR_HEIGHT))
             .left(left)
             .w(px(width))
             .occlude()

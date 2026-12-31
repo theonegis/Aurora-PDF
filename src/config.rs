@@ -438,6 +438,28 @@ impl ThemePalette {
         }
     }
 
+    // Match AuroraTex's Mica tint. Only AppKit supplies a blurred backdrop.
+    pub fn header_stops(&self, active: bool) -> [Rgba; 2] {
+        let strength = if active { 1.0 } else { 0.32 };
+        let (base, left, right) = if self.is_dark {
+            (gpui::rgb(0x1f2026), 0.14, 0.08)
+        } else {
+            (gpui::rgb(0xf6f7fb), 0.11, 0.06)
+        };
+        let mut neighbor = gpui::Hsla::from(self.accent);
+        neighbor.h = (neighbor.h + 0.10).fract();
+        let mut stops = [
+            base.blend(self.with_alpha(self.accent, left * strength)),
+            base.blend(self.with_alpha(neighbor.into(), right * strength)),
+        ];
+        if cfg!(target_os = "macos") {
+            for stop in &mut stops {
+                stop.a = if self.is_dark { 0.88 } else { 0.86 };
+            }
+        }
+        stops
+    }
+
     pub fn with_alpha(&self, color: Rgba, alpha: f32) -> Rgba {
         Rgba {
             r: color.r,
@@ -563,6 +585,23 @@ mod tests {
         let custom_palette = ThemePalette::from_settings(&cfg);
         assert!((custom_palette.accent.r - 1.0).abs() < 0.01);
         assert!((custom_palette.accent.g - 85.0 / 255.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn header_tint_fades_without_changing_opacity() {
+        let mut cfg = AppSettings::default();
+        for theme in [cfg.theme, ThemeId::Black] {
+            cfg.theme = theme;
+            let palette = ThemePalette::from_settings(&cfg);
+            let active = palette.header_stops(true);
+            let inactive = palette.header_stops(false);
+            assert_ne!(active, inactive);
+            assert_ne!(active[0], active[1]);
+            for (a, b) in active.into_iter().zip(inactive) {
+                assert_eq!(a.a, b.a);
+                assert_eq!(a.a < 1.0, cfg!(target_os = "macos"));
+            }
+        }
     }
 
     #[test]

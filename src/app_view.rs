@@ -24,7 +24,8 @@ use crate::pdf_engine::{
 };
 use crate::webview_manager::{ProviderSessionInfo, WryProviderManager, WryWebViewSlot};
 use gpui::{
-    actions, canvas, div, img, prelude::*, px, relative, rgb, uniform_list, AnyElement, AnyView,
+    actions, canvas, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb,
+    rgba, uniform_list, AnyElement, AnyView,
     App, Bounds, ClipboardItem, Context, CursorStyle, Decorations, DispatchPhase, Entity,
     FocusHandle, Focusable, FontWeight, HighlightStyle, InteractiveElement, IntoElement,
     KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Modifiers,
@@ -58,17 +59,18 @@ actions!(
 const CONTEXT_NAME: &str = "AuroraApp";
 const MIN_PDF_ZOOM: f32 = 0.5;
 const MAX_PDF_ZOOM: f32 = 3.0;
-const TOOLBAR_HEIGHT: f32 = if cfg!(target_os = "macos") { 40.0 } else { 46.0 };
-pub(crate) const MAC_TITLE_HEIGHT: f32 = 30.0;
+pub(crate) const TOOLBAR_HEIGHT: f32 = 40.0;
 const MIN_COMPOSER_HEIGHT: f32 = 108.0;
 const MAX_COMPOSER_HEIGHT: f32 = 360.0;
 const DEFAULT_COMPOSER_HEIGHT: f32 = 150.0;
 
-fn title_height(window: &Window) -> f32 {
-    if cfg!(target_os = "macos") && !window.is_fullscreen() {
-        MAC_TITLE_HEIGHT
-    } else {
-        0.0
+#[cfg(target_os = "macos")]
+fn drag_window() {
+    let mtm = objc2::MainThreadMarker::new().expect("AppKit requires the main thread");
+    if let Some(event) = objc2_app_kit::NSApplication::sharedApplication(mtm).currentEvent() {
+        if let Some(window) = event.window(mtm) {
+            window.performWindowDragWithEvent(&event);
+        }
     }
 }
 
@@ -122,7 +124,8 @@ pub fn sync_gpui_component_theme(palette: &ThemePalette, cx: &mut App) {
     let surface_muted = palette
         .card_bg
         .blend(palette.with_alpha(palette.accent, 0.06));
-    theme.colors.background = palette.canvas_bg.into();
+    // Keep the backdrop visible through the header only.
+    theme.colors.background = gpui::transparent_black();
     theme.colors.foreground = palette.ink.into();
     theme.colors.primary = palette.accent.into();
     theme.colors.primary_active = palette.accent_deep.into();
@@ -151,13 +154,8 @@ pub fn sync_gpui_component_theme(palette: &ThemePalette, cx: &mut App) {
     theme.colors.scrollbar = gpui::transparent_black();
     theme.colors.scrollbar_thumb = palette.with_alpha(palette.accent, 0.32).into();
     theme.colors.scrollbar_thumb_hover = palette.with_alpha(palette.accent, 0.52).into();
-    // Root fills the window with theme.background and gpui-component's window
-    // border draws a square 1px frame. On Linux/Windows the rounded app root
-    // provides the visible surface, so keep the backdrop transparent instead
-    // of patching gpui-component.
     #[cfg(not(target_os = "macos"))]
     {
-        theme.colors.background = gpui::transparent_black();
         theme.colors.window_border = gpui::transparent_black();
     }
 }
@@ -1672,8 +1670,15 @@ impl AuroraApp {
     fn render_top_chrome(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
         let window_radius = frame_radius(window.is_maximized() || window.is_fullscreen());
+        let [left, right] = p.header_stops(window.is_window_active());
+        let (sheen, edge, stroke) = if p.is_dark {
+            (0xffffff0e, 0xffffff1a, 0xffffff1c)
+        } else {
+            (0xffffff52, 0xffffffb8, 0x00000016)
+        };
         let custom_window_controls = cfg!(target_os = "windows")
-            || matches!(window.window_decorations(), Decorations::Client { .. });
+            || (cfg!(target_os = "linux")
+                && matches!(window.window_decorations(), Decorations::Client { .. }));
         let active_doc = self.active_doc();
         let active_doc_id = active_doc.map(|d| d.id().to_string()).unwrap_or_default();
         let has_doc = active_doc.is_some();
@@ -1688,14 +1693,36 @@ impl AuroraApp {
             .h(px(TOOLBAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
-            .px(px(12.0))
+            .pl(px(if cfg!(target_os = "macos") && !window.is_fullscreen() {
+                88.0
+            } else {
+                12.0
+            }))
+            .pr(px(if cfg!(target_os = "windows") { 0.0 } else { 12.0 }))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .bg(p.chrome_bg)
+            .relative()
+            .bg(linear_gradient(
+                108.0,
+                linear_color_stop(left, 0.0),
+                linear_color_stop(right, 1.0),
+            ))
             .border_b_1()
-            .border_color(p.line)
+            .border_color(rgba(stroke))
+            .child(
+                div().absolute().inset_0().rounded_t(window_radius)
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgba(sheen), 0.0),
+                        linear_color_stop(rgba(0xffffff00), 1.0),
+                    )),
+            )
+            .child(
+                div().absolute().top_0().left(window_radius).right(window_radius)
+                    .h(px(1.0)).bg(rgba(edge)),
+            )
             .when(!cfg!(target_os = "macos"), |el| {
                 el.rounded_tl(window_radius).rounded_tr(window_radius)
             })
@@ -1724,6 +1751,16 @@ impl AuroraApp {
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
                     this.header_press_start = None;
                 }))
+            })
+            .when(cfg!(target_os = "macos"), |bar| {
+                bar.on_mouse_down(MouseButton::Left, |ev, window, _| {
+                    if ev.click_count == 2 {
+                        window.titlebar_double_click();
+                    } else if ev.click_count == 1 {
+                        #[cfg(target_os = "macos")]
+                        drag_window();
+                    }
+                })
             })
             // Left: Document tabs and file actions
             .child(
@@ -2000,7 +2037,11 @@ impl AuroraApp {
                     .when(self.search_open && searchable, |el| {
                         el.child(
                             div()
-                                .w(px(132.0))
+                                .w(px(if window.viewport_size().width < px(1000.0) {
+                                    92.0
+                                } else {
+                                    132.0
+                                }))
                                 .h(px(28.0))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
@@ -2273,6 +2314,7 @@ impl AuroraApp {
             .rounded(px(9.0))
             .bg(bg)
             .group("toolbar-icon")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
             })
@@ -5902,8 +5944,13 @@ impl Render for AuroraApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(!cfg!(target_os = "macos"), |el| el.rounded(frame_radius(maximized)))
-            .bg(p.canvas_bg)
+            .when_else(
+                cfg!(target_os = "macos"),
+                |root| root.child(
+                    div().absolute().inset_0().top(px(TOOLBAR_HEIGHT)).bg(p.canvas_bg),
+                ),
+                |root| root.rounded(frame_radius(maximized)).bg(p.canvas_bg),
+            )
             .text_color(p.ink)
             .when_some(ui_font, |el, font| el.font_family(font))
             .on_action(cx.listener(|this, _: &OpenDocumentAction, window, cx| {
@@ -5995,35 +6042,6 @@ impl Render for AuroraApp {
                 .absolute()
                 .size_full(),
             )
-            .when(title_height(window) > 0.0, |root| {
-                root.child(
-                    div()
-                        .id("mac-title")
-                        .w_full()
-                        .h(px(MAC_TITLE_HEIGHT))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgb(if p.is_dark { 0x08151b } else { 0xdfe3e9 }))
-                        .border_b_1()
-                        .border_color(p.with_alpha(p.ink, 0.22))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if window.is_window_active() {
-                            p.ink
-                        } else {
-                            p.soft_ink
-                        })
-                        .window_control_area(WindowControlArea::Drag)
-                        .on_mouse_down(MouseButton::Left, |ev, window, _| {
-                            if ev.click_count == 2 {
-                                window.titlebar_double_click();
-                            }
-                        })
-                        .child(crate::webview_manager::MAIN_WINDOW_TITLE),
-                )
-            })
             .child(self.render_top_chrome(window, cx))
             .when_some(self.status_error.clone(), |el, message| {
                 el.child(
