@@ -1698,6 +1698,7 @@ impl AuroraApp {
             .justify_between()
             .gap(px(8.0))
             .bg(caption.background())
+            .text_color(caption.ink)
             .border_b_1()
             .border_color(caption.edge)
             .when(!cfg!(target_os = "macos"), |el| {
@@ -1744,15 +1745,8 @@ impl AuroraApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .when(!self.docs.is_empty(), |group| group.gap(px(6.0)))
                     .min_w_0()
-                    .child(
-                        caption.brand(
-                            "icons/128x128.png".into(),
-                            crate::webview_manager::MAIN_WINDOW_TITLE,
-                            !has_doc || window.viewport_size().width >= px(1120.0),
-                        ).mr(px(8.0)),
-                    )
                     .child(
                         div()
                             .id("doc-tabs-strip")

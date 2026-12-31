@@ -5,7 +5,6 @@ use image::Frame;
 use smallvec::SmallVec;
 use std::{borrow::Cow, sync::Arc};
 
-const HEADER_ICON: &[u8] = include_bytes!("../assets/icons/128x128.png");
 const AURORA_LOGO_SVG: &[u8] = include_bytes!("../assets/aurora.svg");
 const SUPPORT_WECHAT_JPG: &[u8] = include_bytes!("../assets/support/IMG_2816.JPG");
 const SUPPORT_ALIPAY_JPG: &[u8] = include_bytes!("../assets/support/IMG_2817.JPG");
@@ -79,7 +78,6 @@ impl AssetSource for AuroraAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let path = path.trim_start_matches('/');
         match path {
-            "icons/128x128.png" => Ok(Some(Cow::Borrowed(HEADER_ICON))),
             "aurora.svg" => Ok(Some(Cow::Borrowed(AURORA_LOGO_SVG))),
             "support/IMG_2816.JPG" => Ok(Some(Cow::Borrowed(SUPPORT_WECHAT_JPG))),
             "support/IMG_2817.JPG" => Ok(Some(Cow::Borrowed(SUPPORT_ALIPAY_JPG))),
@@ -95,9 +93,6 @@ impl AssetSource for AuroraAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = gpui_component_assets::Assets.list(path).unwrap_or_default();
-        if matches!(path.trim_end_matches('/'), "" | "." | "icons") {
-            items.push("icons/128x128.png".into());
-        }
         if path.is_empty() || path == "." {
             items.push("aurora.svg".into());
             items.push("support/IMG_2816.JPG".into());
