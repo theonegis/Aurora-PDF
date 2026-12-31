@@ -60,10 +60,10 @@ pub fn run() {
                 app_id: Some("aurora-pdf".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some(webview_manager::MAIN_WINDOW_TITLE.into()),
-                    // Linux/Windows 使用自绘标题栏与窗口按钮；macOS 保留原生交通灯。
-                    appears_transparent: !cfg!(target_os = "macos"),
-                    // 由 AppKit 根据原生标题栏高度布局三个窗口按钮。
-                    traffic_light_position: None,
+                    appears_transparent: true,
+                    traffic_light_position: cfg!(target_os = "macos").then(|| {
+                        gpui::point(px(12.0), px((app_view::MAC_TITLE_HEIGHT - 14.0) / 2.0))
+                    }),
                 }),
                 #[cfg(target_os = "linux")]
                 window_decorations: Some(WindowDecorations::Client),

@@ -58,10 +58,19 @@ actions!(
 const CONTEXT_NAME: &str = "AuroraApp";
 const MIN_PDF_ZOOM: f32 = 0.5;
 const MAX_PDF_ZOOM: f32 = 3.0;
-const TOOLBAR_HEIGHT: f32 = 46.0;
+const TOOLBAR_HEIGHT: f32 = if cfg!(target_os = "macos") { 40.0 } else { 46.0 };
+pub(crate) const MAC_TITLE_HEIGHT: f32 = 30.0;
 const MIN_COMPOSER_HEIGHT: f32 = 108.0;
 const MAX_COMPOSER_HEIGHT: f32 = 360.0;
 const DEFAULT_COMPOSER_HEIGHT: f32 = 150.0;
+
+fn title_height(window: &Window) -> f32 {
+    if cfg!(target_os = "macos") && !window.is_fullscreen() {
+        MAC_TITLE_HEIGHT
+    } else {
+        0.0
+    }
+}
 
 const FALLBACK_SYSTEM_FONTS: &[&str] = &[
     "PingFang SC",
@@ -1674,19 +1683,12 @@ impl AuroraApp {
         let llm_panel_open = self.llm_panel_open && !self.annotation_list_open;
         let annotations_panel_open = self.annotation_list_open;
 
-        let left_pad = if cfg!(target_os = "macos") {
-            px(82.0)
-        } else {
-            px(12.0)
-        };
-
         div()
             .id("top-chrome-titlebar")
             .h(px(TOOLBAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
-            .pl(left_pad)
-            .pr(px(12.0))
+            .px(px(12.0))
             .flex()
             .items_center()
             .justify_between()
@@ -5993,7 +5995,35 @@ impl Render for AuroraApp {
                 .absolute()
                 .size_full(),
             )
-            // Unified toolbar
+            .when(title_height(window) > 0.0, |root| {
+                root.child(
+                    div()
+                        .id("mac-title")
+                        .w_full()
+                        .h(px(MAC_TITLE_HEIGHT))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(if p.is_dark { 0x08151b } else { 0xdfe3e9 }))
+                        .border_b_1()
+                        .border_color(p.with_alpha(p.ink, 0.22))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if window.is_window_active() {
+                            p.ink
+                        } else {
+                            p.soft_ink
+                        })
+                        .window_control_area(WindowControlArea::Drag)
+                        .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                            if ev.click_count == 2 {
+                                window.titlebar_double_click();
+                            }
+                        })
+                        .child(crate::webview_manager::MAIN_WINDOW_TITLE),
+                )
+            })
             .child(self.render_top_chrome(window, cx))
             .when_some(self.status_error.clone(), |el, message| {
                 el.child(
