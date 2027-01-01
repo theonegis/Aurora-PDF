@@ -769,8 +769,13 @@ impl AuroraApp {
             return;
         }
         let dialog = rfd::AsyncFileDialog::new()
-            .add_filter("PDF、OFD 和 EPUB 文档", &["pdf", "ofd", "epub"])
-            .set_parent(window);
+            .add_filter("PDF、OFD 和 EPUB 文档", &["pdf", "ofd", "epub"]);
+        // GPUI 0.2.2 的 X11 窗口未实现原生句柄接口，set_parent 会直接 panic。
+        let dialog = if cx.compositor_name() == "X11" {
+            dialog
+        } else {
+            dialog.set_parent(window)
+        };
 
         cx.spawn(async move |this, cx| {
             let Some(file) = dialog.pick_file().await else {

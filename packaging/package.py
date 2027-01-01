@@ -68,9 +68,15 @@ def linux(stage):
     ], cwd=stage, text=True).strip().removeprefix("shlibs:Depends=")
     shutil.rmtree(stage / "debian")
     deb_arch = subprocess.check_output(["dpkg", "--print-architecture"], text=True).strip()
+    # Debian counts each file in whole KiB and each directory as one KiB.
+    installed_size = sum(
+        (path.stat().st_size + 1023) // 1024 if path.is_file() else 1
+        for path in stage.rglob("*")
+    )
     (stage / "DEBIAN").mkdir()
     (stage / "DEBIAN/control").write_text(
         f"Package: aurora-pdf\nVersion: {version}\nArchitecture: {deb_arch}\n"
+        f"Installed-Size: {installed_size}\n"
         f"Maintainer: {manifest['package']['authors'][0]}\n"
         f"Depends: {deps}, libvulkan1\n"
         f"Description: {manifest['package']['description']}\n"
