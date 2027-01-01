@@ -374,6 +374,9 @@ pub struct AuroraApp {
     annotation_message: Option<String>,
     note_input: Entity<InputState>,
 
+    #[cfg(target_os = "linux")]
+    x11_frame: crate::x11_frame::WindowFrame,
+
     // Drag states
     header_press_start: Option<Point<Pixels>>,
     dragging_split: bool,
@@ -636,6 +639,8 @@ impl AuroraApp {
             annotation_close: None,
             annotation_message: None,
             note_input,
+            #[cfg(target_os = "linux")]
+            x11_frame: Default::default(),
             header_press_start: None,
             dragging_split: false,
             split_container_bounds: Bounds::default(),
@@ -5893,6 +5898,10 @@ impl Render for AuroraApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette.clone();
         let maximized = window.is_maximized() || window.is_fullscreen();
+        #[cfg(target_os = "linux")]
+        if cx.compositor_name() == "X11" {
+            self.x11_frame.sync(window, cx);
+        }
         let active_doc_kind = self.active_doc().map(|d| d.is_fixed());
         let entity_for_split = cx.entity().clone();
         let entity_for_zoom_wheel = cx.entity().clone();

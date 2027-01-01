@@ -13,6 +13,8 @@ pub mod pdf_engine;
 pub mod webview_manager;
 #[cfg(target_os = "linux")]
 mod startup;
+#[cfg(target_os = "linux")]
+mod x11_frame;
 
 use app_view::{init_keybindings, AuroraApp};
 #[cfg(target_os = "macos")]
